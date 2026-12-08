@@ -136,6 +136,9 @@ loop(St, Workers) ->
                     ok;
                 {tcp_error, _Sock, _} ->
                     ok;
+                {posipaki_send, {far, Id, _Pname}, Body} ->
+                    {Body2, St2} = encode_value(Body, St),
+                    loop(say_message(Id, Body2, St2, Workers), Workers);
                 tick ->
                     case on_tick(St, Workers) of
                         {ok, St2} -> loop(St2, Workers);

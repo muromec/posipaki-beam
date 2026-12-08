@@ -46,10 +46,24 @@ handle(Body, St) ->
             %% message addressed to that process.
             case maps:get(<<"helper">>, Body, undefined) of
                 {far, Id, _Pname} = Helper ->
-                    {St, [
+                    {St#{helper => Helper}, [
                         #{<<"type">> => <<"HAS_HELPER">>, <<"id">> => Id},
                         {send_to, Helper, #{<<"type">> => <<"HELLO">>}}
                     ]};
+                _ ->
+                    {St, [#{<<"type">> => <<"NO_HELPER">>}]}
+            end;
+        <<"TELL">> ->
+            %% A process that is not this actor sends to the reference: it has
+            %% the connection's pid, which is what self() is inside a handler.
+            case maps:get(helper, St, undefined) of
+                {far, _Id, _Pname} = Helper ->
+                    Connection = self(),
+                    spawn(fun() ->
+                        timer:sleep(50),
+                        posipaki_ref:send(Connection, Helper, #{<<"type">> => <<"LATE">>})
+                    end),
+                    {St, []};
                 _ ->
                     {St, [#{<<"type">> => <<"NO_HELPER">>}]}
             end;

@@ -43,10 +43,13 @@ ok("the handed-out process answers", await until(() => pongs.some((m) => m.type 
 // ── JS → Erlang: the root is handed a process of ours ───────────────────────
 const helperDefinition = defineActor({
   name: "helper",
-  setup: () => ({ hellos: 0 }),
+  setup: () => ({ hellos: 0, lates: 0 }),
   handlers: {
     HELLO() {
       this.state.hellos += 1;
+    },
+    LATE() {
+      this.state.lates += 1;
     },
   },
 });
@@ -61,6 +64,11 @@ ok("our process's id is ours (odd)", typeof helperId === "number" && helperId % 
 console.log("helper id", helperId);
 
 ok("the Erlang side sent to our process", await until(() => helper.state?.hellos === 1));
+
+// The reference is usable from any Erlang process holding the connection pid,
+// not only from the actor that received it.
+root.send({ type: "TELL" });
+ok("another Erlang process can use it", await until(() => helper.state?.lates === 1));
 
 root.stop();
 handed.releaseRef();

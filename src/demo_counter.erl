@@ -2,7 +2,8 @@
 %% side of the wire.
 %%
 %%   {type: "PING"}    -> {type: "PONG", count}
-%%   {type: "ADD", n}  -> {type: "COUNT", count}
+%%   {type: "ADD", n}  -> {type: "COUNT", count}   (n must be an integer)
+%%   {type: "RESET"}   -> {type: "COUNT", count}
 %% and a TICK every two seconds while the client asked for messages.
 
 -module(demo_counter).
@@ -21,10 +22,14 @@ handle_cast(#{<<"type">> := <<"PING">>}, State) ->
     {noreply, State2, [
         #{<<"type">> => <<"PONG">>, <<"count">> => maps:get(count, State2)}
     ]};
-handle_cast(#{<<"type">> := <<"ADD">>, <<"n">> := N}, State) ->
+handle_cast(#{<<"type">> := <<"ADD">>, <<"n">> := N}, State) when is_integer(N) ->
     State2 = State#{count => maps:get(count, State) + N},
     {noreply, State2, [
         #{<<"type">> => <<"COUNT">>, <<"count">> => maps:get(count, State2)}
+    ]};
+handle_cast(#{<<"type">> := <<"RESET">>}, State) ->
+    {noreply, State#{count => 0}, [
+        #{<<"type">> => <<"COUNT">>, <<"count">> => 0}
     ]};
 handle_cast(_Message, State) ->
     {noreply, State}.

@@ -64,7 +64,9 @@ public(State) ->
 handle_cast(#{<<"type">> := <<"PING">>}, State) ->
     {noreply, State, [
         #{<<"type">> => <<"PONG">>, <<"count">> => maps:get(count, State)}
-    ]}.
+    ]};
+handle_cast(#{<<"type">> := <<"ADD">>, <<"n">> := N}, State) when is_integer(N) ->
+    {noreply, State#{count => maps:get(count, State) + N}}.
 ```
 
 Start a listener by hand:
@@ -83,6 +85,8 @@ application:ensure_all_started(posipaki_ws).
 
 `init/1` is handed the arguments the client spawned with. `handle_cast/2` is
 handed one message and answers `{noreply, State}` or `{noreply, State, Emitted}`.
+It is a pattern match on the message, one clause per message type; the demo
+counter in `src/demo_counter.erl` is the small version of that idiom.
 `public/1` is what the client sees as `state` after it tunes in. `tick/1`, if
 exported, runs every two seconds and may emit on its own.
 

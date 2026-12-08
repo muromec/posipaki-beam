@@ -27,8 +27,19 @@ start_server() {
 
 stop_server() {
     kill "$SERVER" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        kill -0 "$SERVER" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -9 "$SERVER" 2>/dev/null || true
     wait "$SERVER" 2>/dev/null || true
-    trap - EXIT
+    # The next group binds the same ports; give the kernel a moment to free them.
+    for _ in $(seq 1 50); do
+        if ! ss -ltn 2>/dev/null | grep -qE ':(8098|8099) '; then return; fi
+        sleep 0.1
+    done
+    echo "ports 8098/8099 did not free" >&2
+    return 1
 }
 
 start_server

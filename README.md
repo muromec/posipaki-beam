@@ -40,6 +40,18 @@ number from one space split by parity — the server takes the even ids, the
 client the odd ones — so an id names one process on the connection, and the
 parity says which side holds it. The root is id 0.
 
+An Erlang pid is a handle, like a posipaki process handle, and the prototype
+serves both kinds:
+
+- `{hand_out, Name}` hands out a **worker** an actor module the connection
+  serves: it has state, emits messages, and answers when it is tuned.
+- `{hand_out_pid, Pid}` hands out a **bare pid**: an address and nothing else.
+  Inbound `$msg` arrives as `{posipaki, Connection, FromName, Body}`, and the
+  process answers with `posipaki_ref:send(Connection, Ref, Body)` using a
+  reference the body carried. A monitor sends `$exit` when the pid dies. A bare
+  handle never sends `$state` and never announces methods, which is exactly how
+  the JS side tells it from a worker.
+
 Both directions are exercised:
 
 - the root hands the client a worker at id 2; the client holds the reference,

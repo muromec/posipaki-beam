@@ -17,7 +17,8 @@ init(Args) ->
     #{
         count => Start,
         pings => 0,
-        label => maps:get(<<"label">>, Args, <<"live">>)
+        label => maps:get(<<"label">>, Args, <<"live">>),
+        bare => spawn(fun bare_loop/0)
     }.
 
 public(St) ->
@@ -53,6 +54,10 @@ handle(Body, St) ->
                 _ ->
                     {St, [#{<<"type">> => <<"NO_HELPER">>}]}
             end;
+        <<"BARE">> ->
+            %% A plain Erlang process: no state, no methods, only an address.
+            {St, [#{<<"type">> => <<"BARE">>,
+                    <<"pid">> => {hand_out_pid, maps:get(bare, St), <<"bare">>}}]};
         <<"TELL">> ->
             %% A process that is not this actor sends to the reference: it has
             %% the connection's pid, which is what self() is inside a handler.
@@ -73,3 +78,17 @@ handle(Body, St) ->
 
 tick(St) ->
     {St, [#{<<"type">> => <<"TICK">>, <<"count">> => maps:get(count, St)}]}.
+
+
+%% A plain process: it knows one message shape and answers the reference the
+%% body carried.  It has no state to publish and no methods to answer.
+bare_loop() ->
+    receive
+        {posipaki, Connection, _From, #{<<"type">> := <<"PING">>, <<"reply">> := Reply}} ->
+            posipaki_ref:send(Connection, Reply, #{<<"type">> => <<"PONG">>, <<"from">> => <<"bare">>}),
+            bare_loop();
+        {posipaki, _Connection, _From, #{<<"type">> := <<"DIE">>}} ->
+            ok;
+        _Other ->
+            bare_loop()
+    end.

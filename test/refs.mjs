@@ -43,13 +43,16 @@ ok("the handed-out process answers", await until(() => pongs.some((m) => m.type 
 // ── JS → Erlang: the root is handed a process of ours ───────────────────────
 const helperDefinition = defineActor({
   name: "helper",
-  setup: () => ({ hellos: 0, lates: 0 }),
+  setup: () => ({ hellos: 0, lates: 0, pongs: 0 }),
   handlers: {
     HELLO() {
       this.state.hellos += 1;
     },
     LATE() {
       this.state.lates += 1;
+    },
+    PONG() {
+      this.state.pongs += 1;
     },
   },
 });
@@ -69,6 +72,31 @@ ok("the Erlang side sent to our process", await until(() => helper.state?.hellos
 // not only from the actor that received it.
 root.send({ type: "TELL" });
 ok("another Erlang process can use it", await until(() => helper.state?.lates === 1));
+
+// ── a bare Erlang pid: an address and nothing else ──────────────────────────
+root.send({ type: "BARE" });
+await until(() => messages.some((m) => m.type === "BARE"));
+const bare = messages.find((m) => m.type === "BARE")?.pid;
+ok("a bare pid arrives as a process handle", typeof bare?.send === "function");
+bare.holdRef();
+ok("it has no state", bare.state === null);
+
+// The reply goes to a process reference the bare pid was given.  A message to
+// the client's root would land in the proxy's own handlers, not in a
+// subscriber, so the reference here is the helper.
+bare.send({ type: "PING", reply: helper });
+ok(
+  "the bare pid answers the reference it was given",
+  await until(() => helper.state?.pongs === 1),
+);
+
+const stopped = bare.stop().then(
+  () => "ended",
+  (error) => `rejected: ${error.message}`,
+);
+const outcome = await Promise.race([stopped, sleep(2000).then(() => "pending")]);
+ok("stopping it ends the handle", outcome === "ended");
+console.log("bare stop:", outcome);
 
 root.stop();
 handed.releaseRef();

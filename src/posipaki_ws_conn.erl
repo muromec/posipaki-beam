@@ -25,6 +25,7 @@
     name,
     module,
     state,
+    kind = actor,           %% actor | {bare, Pid}
     kinds = #{},            %% stream kind => true
     paused = false
 }).
@@ -136,12 +137,31 @@ loop(St, Workers) ->
                     ok;
                 {tcp_error, _Sock, _} ->
                     ok;
+                {'DOWN', _Mon, process, _Pid, Reason} ->
+                    case [P || P <- maps:values(St#st.mine),
+                               P#proc.kind =:= {bare, _Pid}] of
+                        [] -> loop(St, Workers);
+                        [Proc | _] ->
+                            St1 = case maps:is_key(<<"exit">>, Proc#proc.kinds) of
+                                true ->
+                                    Code = case Reason of normal -> 0; shutdown -> 0; _ -> 1 end,
+                                    send_json(St#st.sock, #{
+                                        <<"$exit">> => #{<<"code">> => Code, <<"state">> => null},
+                                        <<"to">> => Proc#proc.id}),
+                                    St;
+                                false -> St
+                            end,
+                            loop(St1#st{
+                                mine = maps:remove(Proc#proc.id, St1#st.mine),
+                                announced = maps:remove(Proc#proc.id, St1#st.announced)
+                            }, Workers)
+                    end;
                 {posipaki_send, {far, Id, _Pname}, Body} ->
                     {Body2, St2} = encode_value(Body, St),
                     loop(say_message(Id, Body2, St2, Workers), Workers);
                 tick ->
                     case on_tick(St, Workers) of
-                        {ok, St2} -> loop(St2, Workers);
+                        {ok, St2, _W} -> loop(St2, Workers);
                         stop -> ws_close(St)
                     end
             end
@@ -283,9 +303,14 @@ tune(To, Frame, St, Workers) ->
             Streams = maps:get(<<"streams">>, Body, []),
             Proc2 = Proc#proc{kinds = maps:from_list([{K, true} || K <- Streams])},
             St2 = store(Proc2, St),
-            case maps:is_key(<<"state">>, Proc2#proc.kinds) of
-                true -> say_state(Proc2, St2, Workers);
-                false -> {ok, St2, Workers}
+            case Proc2#proc.kind =/= actor of
+                true ->
+                    {ok, St2, Workers};
+                false ->
+                    case maps:is_key(<<"state">>, Proc2#proc.kinds) of
+                        true -> say_state(Proc2, St2, Workers);
+                        false -> {ok, St2, Workers}
+                    end
             end
     end.
 
@@ -295,6 +320,12 @@ message(To, Frame, St, Workers) ->
             {ok, St, Workers};
         #proc{paused = true} ->
             {ok, St, Workers};
+        #proc{kind = {bare, Pid}} ->
+            {Body, St1} = decode_value(
+                maps:get(<<"body">>, maps:get(<<"$msg">>, Frame, #{}), #{}), St),
+            From = maps:get(<<"fromName">>, maps:get(<<"$msg">>, Frame, #{}), <<"remote">>),
+            Pid ! {posipaki, self(), From, Body},
+            {ok, St1, Workers};
         Proc ->
             {Body0, St1} = decode_value(maps:get(<<"body">>, maps:get(<<"$msg">>, Frame, #{}), #{}), St),
             Result = try (Proc#proc.module):handle(Body0, Proc#proc.state) catch _:_ -> error end,
@@ -324,6 +355,9 @@ pause(To, Paused, St, Workers) ->
 stop_proc(To, St, Workers) ->
     case fetch(To, St) of
         none ->
+            {ok, St, Workers};
+        #proc{kind = {bare, Pid}} ->
+            exit(Pid, shutdown),   %% the monitor says the end
             {ok, St, Workers};
         Proc ->
             St1 = case maps:is_key(<<"exit">>, Proc#proc.kinds) of
@@ -514,6 +548,14 @@ encode_value(Value, St) when is_map(Value) ->
         Value
     ),
     {Mapped, St2};
+encode_value({hand_out_pid, Pid}, St) when is_pid(Pid) ->
+    encode_value({hand_out_pid, Pid, <<"pid">>}, St);
+encode_value({hand_out_pid, Pid, Name}, St) when is_pid(Pid) ->
+    Id = St#st.next_id,
+    _Mon = erlang:monitor(process, Pid),
+    Proc = #proc{id = Id, name = Name, kind = {bare, Pid}},
+    St2 = St#st{next_id = Id + 2, mine = maps:put(Id, Proc, St#st.mine)},
+    {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Name}}, St2};
 encode_value({hand_out, Name}, St) ->
     case hand_out(Name, St) of
         undefined ->
@@ -539,4 +581,16 @@ encode_value(Value, St) ->
     {Value, St}.
 
 send_json(Sock, Frame) ->
-    ws_send(Sock, 1, iolist_to_binary(json:encode(Frame))).
+    %% A value JSON has no type for — a pid, a ref, a fun — is the actor's
+    %% mistake, not the connection's.  The far side is told the wire refused it
+    %% and the session goes on; the alternative is one bad value taking down
+    %% every process this connection serves.
+    try json:encode(Frame) of
+        Line ->
+            ws_send(Sock, 1, iolist_to_binary(Line))
+    catch
+        Class:Reason ->
+            io:format("posipaki_ws: a frame could not be encoded: ~p:~p~n", [Class, Reason]),
+            ws_send(Sock, 1, iolist_to_binary(json:encode(
+                #{<<"$error">> => <<"a value in the frame has no JSON form">>})))
+    end.

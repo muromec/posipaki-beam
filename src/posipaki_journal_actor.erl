@@ -12,7 +12,7 @@
 -module(posipaki_journal_actor).
 -behaviour(posipaki_actor).
 
--export([init/1, handle_cast/2, public/1, tick/1]).
+-export([init/1, handle_cast/2, public/1]).
 
 init(Args) ->
     Default = application:get_env(posipaki_ws, journal, posipaki_journal),
@@ -46,8 +46,6 @@ handle_cast(_Body, Name) ->
 public(Name) ->
     posipaki_journal_srv:public(Name).
 
-tick(Name) ->
-    {noreply, Name, []}.
 
 record_message(Record) ->
     #{<<"type">> => <<"RECORD">>, <<"record">> => Record}.

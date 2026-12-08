@@ -24,6 +24,18 @@ proc.send({ type: "PING" });
 await Bun.sleep(150);
 proc.send({ type: "ADD", n: 3 });
 
+// A method the Erlang actor announced: the client calls it like any other
+// reflection method.  Wait for the ADD to be folded first, so the answer is
+// the state the test expects.
+const deadlineMethods = Date.now() + 2000;
+while (typeof proc.$reflection?.get !== "function" && Date.now() < deadlineMethods) {
+  await Bun.sleep(20);
+}
+while (!states.some((s) => s?.count === 8) && Date.now() < deadlineMethods) {
+  await Bun.sleep(20);
+}
+const got = await proc.$reflection.get();
+
 // A push the client never asked for, beyond the first tune.
 const deadline = Date.now() + 4000;
 while (!said.some((m) => m.type === "TICK") && Date.now() < deadline) {
@@ -35,6 +47,7 @@ const ok = (label, cond) =>
 ok("state arrives on tune (count 5)", states.some((s) => s?.count === 5));
 ok("PING is answered", said.some((m) => m.type === "PONG" && m.count === 5));
 ok("ADD moves the state", states.some((s) => s?.count === 8));
+ok("a reflection method answers", got?.count === 8);
 ok("the Erlang side pushes TICK", said.some((m) => m.type === "TICK"));
 
 proc.stop();

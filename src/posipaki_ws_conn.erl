@@ -18,7 +18,6 @@
 -export([starting/3]).
 
 -define(WS_GUID, <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>).
--define(TICK_MS, 2000).
 
 -record(proc, {
     id,
@@ -56,7 +55,6 @@ session(Sock, Actor, Workers) ->
     case upgrade(Sock) of
         {ok, _Headers} ->
             send_json(Sock, #{<<"$proto">> => <<"json.v1">>}),
-            erlang:send_after(?TICK_MS, self(), tick),
             inet:setopts(Sock, [{active, true}]),
             loop(#st{sock = Sock, root = #proc{id = 0, module = Actor, state = undefined},
                       mine = #{0 => #proc{id = 0, module = Actor, state = undefined}},
@@ -210,9 +208,14 @@ loop(St, Workers) ->
                 {posipaki_stop_far, Id, _Pname} ->
                     send_json(St#st.sock, #{<<"$stop">> => #{}, <<"to">> => Id}),
                     loop(St, Workers);
-                tick ->
-                    case on_tick(St, Workers) of
-                        {ok, St2, _W} -> loop(St2, Workers);
+                {posipaki_info, Message} ->
+                    case actor_info(0, Message, St, Workers) of
+                        {ok, St1, W} -> loop(St1, W);
+                        stop -> ws_close(St)
+                    end;
+                {posipaki_info, Id, Message} ->
+                    case actor_info(Id, Message, St, Workers) of
+                        {ok, St1, W} -> loop(St1, W);
                         stop -> ws_close(St)
                     end
             end
@@ -311,16 +314,22 @@ dispatch(Frame, #st{phase = init} = St0, Workers) ->
             St = St1#st{root = Root2, mine = maps:put(0, Root2, St1#st.mine),
                         announced = #{0 => true}},
             %% The root crossed: it is numbered, and what it can answer is said
-            %% before anything about it.  There is no reflection surface here.
-            send_json(St#st.sock, #{<<"$r.methods">> => [], <<"to">> => 0}),
+            %% before anything about it.
+            send_json(St#st.sock,
+                      #{<<"$r.methods">> => methods_of(Root2#proc.module), <<"to">> => 0}),
             {ok, St#st{phase = serving}, Workers};
         _ ->
             bad(<<"expected $init">>, St0, Workers)
     end;
 dispatch(Frame, #st{phase = serving} = St, Workers) ->
-    case maps:get(<<"to">>, Frame, undefined) of
-        undefined -> {ok, St, Workers};
-        To -> control(To, Frame, St, Workers)
+    case reflection_call(Frame, St, Workers) of
+        none ->
+            case maps:get(<<"to">>, Frame, undefined) of
+                undefined -> {ok, St, Workers};
+                To -> control(To, Frame, St, Workers)
+            end;
+        Answer ->
+            Answer
     end.
 
 control(To, Frame, St, Workers) ->
@@ -512,6 +521,29 @@ hand_out(Name, St) ->
             {Id, St}
     end.
 
+%% A message the actor sent itself: it runs in this process, so the connection
+%% receives its own timer messages and hands them back by id.
+actor_info(Id, Message, St, Workers) ->
+    case maps:get(Id, St#st.mine, none) of
+        #proc{kind = actor, module = M, state = S} = Proc ->
+            case erlang:function_exported(M, handle_info, 2) of
+                true ->
+                    Result = try M:handle_info(Message, S) catch _:_ -> error end,
+                    case Result of
+                        {noreply, NewState} ->
+                            changed(Proc, NewState, [], St, Workers);
+                        {noreply, NewState, Emitted} when is_list(Emitted) ->
+                            changed(Proc, NewState, Emitted, St, Workers);
+                        _ ->
+                            {ok, St, Workers}
+                    end;
+                false ->
+                    {ok, St, Workers}
+            end;
+        _ ->
+            {ok, St, Workers}
+    end.
+
 remove_pid(Pid, Pids) ->
     maps:filter(fun(P, _Id) -> P =/= Pid end, Pids).
 
@@ -527,9 +559,14 @@ emit_all(Proc, Emitted, St, Workers) ->
                     St2;
                 Body when is_map(Body) ->
                     _ = notify({local, Proc#proc.id}, {message, Body}, StAcc),
-                    {Body2, St2} = encode_value(Body, StAcc),
-                    say_message(Proc#proc.id, Body2, St2, Workers),
-                    St2;
+                    case maps:is_key(<<"message">>, Proc#proc.kinds) of
+                        true ->
+                            {Body2, St2} = encode_value(Body, StAcc),
+                            say_message(Proc#proc.id, Body2, St2, Workers),
+                            St2;
+                        false ->
+                            StAcc
+                    end;
                 _Other ->
                     StAcc
             end
@@ -554,7 +591,11 @@ announce_in(Value, St) when is_map(Value) ->
         #{<<"id">> := Id} when is_integer(Id), Id > 0, Id rem 2 =:= 0 ->
             case maps:is_key(Id, St#st.mine) andalso not maps:is_key(Id, St#st.announced) of
                 true ->
-                    send_json(St#st.sock, #{<<"$r.methods">> => [], <<"to">> => Id}),
+                    Methods = case maps:get(Id, St#st.mine, none) of
+                        #proc{module = M} -> methods_of(M);
+                        none -> []
+                    end,
+                    send_json(St#st.sock, #{<<"$r.methods">> => Methods, <<"to">> => Id}),
                     St#st{announced = maps:put(Id, true, St#st.announced)};
                 false ->
                     St
@@ -584,35 +625,6 @@ say_state(Proc, St, Workers) ->
     Public = (Proc#proc.module):public(Proc#proc.state),
     send_json(St#st.sock, #{<<"$state">> => Public, <<"to">> => Proc#proc.id}),
     {ok, St, Workers}.
-
-on_tick(St, Workers) ->
-    erlang:send_after(?TICK_MS, self(), tick),
-    Procs = maps:values(St#st.mine),
-    lists:foldl(
-        fun(Proc, {ok, StAcc, W}) ->
-            case Proc#proc.paused =:= false
-                 andalso maps:is_key(<<"message">>, Proc#proc.kinds)
-                 andalso erlang:function_exported(Proc#proc.module, tick, 1) of
-                true ->
-                    Tick = try (Proc#proc.module):tick(Proc#proc.state) catch _:_ -> error end,
-                    case Tick of
-                        {noreply, NewState} ->
-                            {ok, store(Proc#proc{state = NewState}, StAcc), W};
-                        {noreply, NewState, Emitted} when is_list(Emitted) ->
-                            Proc2 = Proc#proc{state = NewState},
-                            St2 = store(Proc2, StAcc),
-                            St3 = emit_all(Proc2, Emitted, St2, W),
-                            {ok, St3, W};
-                        _ ->
-                            {ok, StAcc, W}
-                    end;
-                false ->
-                    {ok, StAcc, W}
-            end
-        end,
-        {ok, St, Workers},
-        Procs
-    ).
 
 %% One message answered: store the fold, say what was emitted, and tell local
 %% subscribers about the move.
@@ -684,6 +696,65 @@ answer_waiters(Id, State, St) ->
         fun({From, Ref}) -> From ! {Ref, {ok, State}} end,
         maps:get(Id, St#st.waiters, [])
     ).
+
+%% ── reflection: a call into a process this side serves ─────────────────────
+
+methods_of(Mod) ->
+    case erlang:function_exported(Mod, methods, 0) of
+        true -> Mod:methods();
+        false -> []
+    end.
+
+reflection_call(Frame, St, Workers) ->
+    case [K || K <- maps:keys(Frame), is_call_key(K)] of
+        [Key | _] ->
+            Name = binary:part(Key, 8, byte_size(Key) - 8),
+            Body = maps:get(Key, Frame, #{}),
+            answer_call(
+                maps:get(<<"to">>, Frame, undefined),
+                Name,
+                maps:get(<<"seq">>, Body, 0),
+                maps:get(<<"args">>, Body, []),
+                St, Workers);
+        [] ->
+            none
+    end.
+
+is_call_key(<<"$r.call.", _/binary>>) -> true;
+is_call_key(_) -> false.
+
+result_key(Name) -> <<"$r.result.", Name/binary>>.
+
+answer_call(To, Name, Seq, Args0, St, Workers) ->
+    {Args, St1} = decode_value(Args0, St),
+    Reply = fun(Answer, StAcc) ->
+        send_json(StAcc#st.sock, #{result_key(Name) => maps:put(<<"seq">>, Seq, Answer)}),
+        {ok, StAcc, Workers}
+    end,
+    case maps:get(To, St1#st.mine, none) of
+        #proc{kind = actor, module = M, state = State} = Proc ->
+            case erlang:function_exported(M, handle_call, 3) of
+                true ->
+                    Result = try M:handle_call(Name, Args, State)
+                             catch _:_ -> {error, <<"the method failed">>} end,
+                    case Result of
+                        {reply, Value, NewState} ->
+                            Proc2 = Proc#proc{state = NewState},
+                            St2 = store(Proc2, St1),
+                            {Value2, St3} = encode_value(Value, St2),
+                            Reply(#{<<"value">> => Value2}, St3);
+                        {noreply, NewState} ->
+                            St2 = store(Proc#proc{state = NewState}, St1),
+                            Reply(#{<<"error">> => <<"the method did not answer">>}, St2);
+                        _ ->
+                            Reply(#{<<"error">> => <<"the method answered badly">>}, St1)
+                    end;
+                false ->
+                    Reply(#{<<"error">> => <<"no such method">>}, St1)
+            end;
+        _ ->
+            Reply(#{<<"error">> => <<"no such process">>}, St1)
+    end.
 
 %% ── values: process references both ways ───────────────────────────────────
 

@@ -9,9 +9,10 @@
 -module(demo_counter).
 -behaviour(posipaki_actor).
 
--export([init/1, public/1, handle_cast/2, tick/1]).
+-export([init/1, public/1, handle_cast/2, handle_call/3, handle_info/2, methods/0]).
 
 init(Args) ->
+    schedule_tick(),
     {ok, #{count => maps:get(<<"start">>, Args, 0), pings => 0}}.
 
 public(#{count := Count, pings := Pings}) ->
@@ -34,7 +35,19 @@ handle_cast(#{<<"type">> := <<"RESET">>}, State) ->
 handle_cast(_Message, State) ->
     {noreply, State}.
 
-tick(State) ->
+methods() ->
+    [<<"get">>].
+
+handle_call(<<"get">>, [], State) ->
+    {reply, #{<<"count">> => maps:get(count, State)}, State};
+handle_call(_Method, _Args, State) ->
+    {reply, {error, unknown_method}, State}.
+
+handle_info(tick, State) ->
+    schedule_tick(),
     {noreply, State, [
         #{<<"type">> => <<"TICK">>, <<"count">> => maps:get(count, State)}
     ]}.
+
+schedule_tick() ->
+    erlang:send_after(2000, self(), {posipaki_info, tick}).

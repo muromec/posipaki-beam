@@ -35,6 +35,7 @@
     mine = #{},             %% id => #proc{}
     theirs = #{},           %% id => {far, Id, Pname}
     next_id = 2,
+    announced = #{},        %% id => true: what this connection has said it can answer
     phase = proto,          %% proto | init | serving
     buf = <<>>
 }).
@@ -233,7 +234,8 @@ dispatch(Frame, #st{phase = init} = St0, Workers) ->
             Root = (St1#st.root)#proc{name = RootName},
             RootState = (Root#proc.module):init(Args),
             Root2 = Root#proc{state = RootState},
-            St = St1#st{root = Root2, mine = maps:put(0, Root2, St1#st.mine)},
+            St = St1#st{root = Root2, mine = maps:put(0, Root2, St1#st.mine),
+                        announced = #{0 => true}},
             %% The root crossed: it is numbered, and what it can answer is said
             %% before anything about it.  There is no reflection surface here.
             send_json(St#st.sock, #{<<"$r.methods">> => [], <<"to">> => 0}),
@@ -386,11 +388,34 @@ emit_all(Proc, Emitted, St, Workers) ->
         Emitted
     ).
 
-say_message(To, Body, St, _Workers) ->
-    send_json(St#st.sock, #{
-        <<"$msg">> => #{<<"fromName">> => from_name(To, St), <<"body">> => Body},
+say_message(To, Body, St0, _Workers) ->
+    send_json(St0#st.sock, #{
+        <<"$msg">> => #{<<"fromName">> => from_name(To, St0), <<"body">> => Body},
         <<"to">> => To
     }),
+    %% A process the frame carried has now crossed: say what it can answer,
+    %% after the frame that named it.  The list is empty here, but the frame
+    %% still belongs to the protocol.
+    announce_in(Body, St0).
+
+%% Announce a worker the frame just handed over, once.
+announce_in(Value, St) when is_map(Value) ->
+    St1 = case maps:get(<<"$p">>, Value, undefined) of
+        #{<<"id">> := Id} when is_integer(Id), Id > 0, Id rem 2 =:= 0 ->
+            case maps:is_key(Id, St#st.mine) andalso not maps:is_key(Id, St#st.announced) of
+                true ->
+                    send_json(St#st.sock, #{<<"$r.methods">> => [], <<"to">> => Id}),
+                    St#st{announced = maps:put(Id, true, St#st.announced)};
+                false ->
+                    St
+            end;
+        _ ->
+            St
+    end,
+    maps:fold(fun(_K, V, StAcc) -> announce_in(V, StAcc) end, St1, Value);
+announce_in(Value, St) when is_list(Value) ->
+    lists:foldl(fun(V, StAcc) -> announce_in(V, StAcc) end, St, Value);
+announce_in(_Value, St) ->
     St.
 
 from_name(To, St) ->

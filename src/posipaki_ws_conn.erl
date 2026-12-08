@@ -33,7 +33,8 @@
 -record(st, {
     sock,
     root,                   %% #proc{} at id 0
-    mine = #{},             %% id => #proc{}
+    mine = #{},             %% id => #proc{} (the root and everything numbered)
+    workers = #{},          %% name => #proc{}, numbered when first handed out
     theirs = #{},           %% id => {far, Id, Pname}
     next_id = 2,
     announced = #{},        %% id => true: what this connection has said it can answer
@@ -255,7 +256,7 @@ dispatch(Frame, #st{phase = init} = St0, Workers) ->
             Args = maps:without([<<"rootName">>, <<"parentName">>, <<"parentIdName">>], Init),
             RootName = maps:get(<<"rootName">>, Init, <<"live">>),
             %% The workers are this connection's, spawned with the root.
-            {St1, _Names} = spawn_workers(Workers, St0),
+            St1 = spawn_workers(Workers, St0),
             Root = (St1#st.root)#proc{name = RootName},
             RootState = (Root#proc.module):init(Args),
             Root2 = Root#proc{state = RootState},
@@ -374,7 +375,11 @@ stop_proc(To, St, Workers) ->
                 0 ->
                     stop;                              % the root's end is the session's
                 _ ->
-                    {ok, St1#st{mine = maps:remove(To, St1#st.mine)}, Workers}
+                    Name = Proc#proc.name,
+                    {ok, St1#st{
+                        mine = maps:remove(To, St1#st.mine),
+                        workers = maps:remove(Name, St1#st.workers)
+                    }, Workers}
             end
     end.
 
@@ -389,20 +394,31 @@ store(Proc, St) ->
 
 spawn_workers(Workers, St) ->
     lists:foldl(
-        fun({Name, Mod}, {StAcc, Names}) ->
-            Id = StAcc#st.next_id,
-            Proc = #proc{id = Id, name = Name, module = Mod, state = Mod:init(#{})},
-            {StAcc#st{next_id = Id + 2, mine = maps:put(Id, Proc, StAcc#st.mine)},
-             Names#{Name => Id}}
+        fun({Name, Mod}, StAcc) ->
+            Proc = #proc{id = undefined, name = Name, module = Mod, state = Mod:init(#{})},
+            StAcc#st{workers = maps:put(Name, Proc, StAcc#st.workers)}
         end,
-        {St, #{}},
+        St,
         Workers
     ).
 
+%% A worker is numbered when it first crosses, like a pid: an id names a
+%% process the far side has been told about, and one it never hears of costs
+%% nothing.  The name keeps the number, so handing it out twice is one process.
 hand_out(Name, St) ->
-    case [Id || #proc{id = Id, name = N} <- maps:values(St#st.mine), N =:= Name] of
-        [Id | _] -> Id;
-        [] -> undefined
+    case maps:get(Name, St#st.workers, undefined) of
+        undefined ->
+            {undefined, St};
+        #proc{id = undefined} = Proc ->
+            Id = St#st.next_id,
+            Proc2 = Proc#proc{id = Id},
+            {Id, St#st{
+                next_id = Id + 2,
+                mine = maps:put(Id, Proc2, St#st.mine),
+                workers = maps:put(Name, Proc2, St#st.workers)
+            }};
+        #proc{id = Id} ->
+            {Id, St}
     end.
 
 remove_pid(Pid, Pids) ->
@@ -563,10 +579,10 @@ encode_value({hand_out_pid, Pid, Name}, St) when is_pid(Pid) ->
     {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Name}}, St2};
 encode_value({hand_out, Name}, St) ->
     case hand_out(Name, St) of
-        undefined ->
-            {null, St};
-        Id ->
-            {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Name}}, St}
+        {undefined, St2} ->
+            {null, St2};
+        {Id, St2} ->
+            {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Name}}, St2}
     end;
 encode_value({far, Id, Pname}, St) ->
     {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Pname}}, St};

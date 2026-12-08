@@ -1,11 +1,7 @@
 // The second direction: an Erlang journal is the durable authority, and JS
 // posipaki followers only fold what it emits.
 
-import { remoteClient, wsClientSpawner } from "/home/muromec/src/posipaki/dist/remote/index.js";
-import {
-  makeDurableProxyActor,
-  requesting,
-} from "/home/muromec/src/posipaki/packages/durable-actor/dist/index.js";
+import { remoteClient, wsClientSpawner, makeDurableProxyActor, requesting } from "./posipaki.mjs";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:8098";
 

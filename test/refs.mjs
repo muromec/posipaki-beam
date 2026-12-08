@@ -1,8 +1,7 @@
 // Process references both ways: the Erlang root hands the JS side a worker,
 // and the JS side hands the Erlang root a process of its own.
 
-import { remoteClient, wsClientSpawner } from "/home/muromec/src/posipaki/dist/remote/index.js";
-import { defineActor } from "/home/muromec/src/posipaki/dist/index.js";
+import { remoteClient, wsClientSpawner, defineActor } from "./posipaki.mjs";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:8099";
 const sleep = (ms) => Bun.sleep(ms);

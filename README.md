@@ -1,106 +1,179 @@
 # posipaki-beam
 
-Erlang services that speak posipaki's own remote protocol. The library already
-has a client for Erlang's distribution protocol (`posipaki-erlang-bridge`); this
-is the other direction: a BEAM node that a JS posipaki client connects to as if
-the served actor were any other remote actor. No changes were needed on the JS
-side.
+Serve Erlang processes to posipaki clients, and keep a posipaki durable actor's
+authority in Erlang.
 
-## Layout
+It is the other end of the wire posipaki's `remoteClient` already speaks
+(`ws/json.v1`). Your JS code does not change: an Erlang actor is a remote actor
+like any other.
 
-| file | what it is |
-| --- | --- |
-| `src/posipaki_actor.erl` | the behaviour a served actor implements: `init/1`, `handle/2`, `public/1`, optional `tick/1` |
-| `src/posipaki_ws.erl` | a listener: one port, one actor module, one connection process per client |
-| `src/posipaki_ws_conn.erl` | one connection: HTTP upgrade, RFC 6455 framing, and the server half of `ws/json.v1` |
-| `src/posipaki_journal.erl` | the behaviour a durable authority implements: `filter/2`, `map/2`, `reduce/2`, `public/1` |
-| `src/posipaki_journal_srv.erl` | a durable authority process: the log, the fold, the four rules |
-| `src/posipaki_journal_actor.erl` | the durable protocol (`ADD_RECORD`, `ATTACH`, `DETACH`) as a served actor |
-| `src/posipaki_ws_app.erl`, `_sup.erl` | the OTP application and supervisor |
-| `src/demo_counter.erl` | a live counter: answers PING/ADD, pushes TICK |
-| `src/demo_echo.erl` | a worker the root hands to the far side |
-| `src/demo_journal.erl` | the durable spec: add a positive number, never pass 100 |
+Two things you can build with it:
 
-## The wire
+- an actor in Erlang, spawned and driven from JS over a WebSocket;
+- a durable actor whose log and fold live in Erlang, followed from JS with
+  `makeDurableProxyActor`.
 
-| frame | direction | meaning |
-| --- | --- | --- |
-| `$proto` | both | `json.v1` |
-| `$init` | client → Erlang | args, and the name the client calls this end |
-| `$tune` | client → Erlang | which of `state`, `message`, `exit` cross |
-| `$msg` | both | a message to a served process, or one it emits |
-| `$stop` | client → Erlang | end a served process; on the root, end the session |
-| `$pause`, `$resume` | client → Erlang | stop or resume delivering messages |
-| `$r.methods` | Erlang → client | `[]`; there is no reflection surface yet |
-| `$state` | Erlang → client | a process's public state |
-| `$exit` | Erlang → client | a process ended |
+Status: prototype. The protocol subset is listed in
+[docs/protocol.md](docs/protocol.md).
 
-A process reference crosses as `{"$p":{"id":Id,"pname":Name}}`. The two sides
-number from one space split by parity — the server takes the even ids, the
-client the odd ones — so an id names one process on the connection, and the
-parity says which side holds it. The root is id 0.
+## Quick start
 
-An Erlang pid is a handle, like a posipaki process handle, and the prototype
-serves both kinds:
+Requires Erlang/OTP 27 or newer (for the built-in `json` module) and Bun or
+Node 22 for the client examples.
 
-- `{hand_out, Name}` hands out a **worker** an actor module the connection
-  serves: it has state, emits messages, and answers when it is tuned.
-- `{hand_out_pid, Pid}` hands out a **bare pid**: an address and nothing else.
-  Inbound `$msg` arrives as `{posipaki, Connection, FromName, Body}`, and the
-  process answers with `posipaki_ref:send(Connection, Ref, Body)` using a
-  reference the body carried. A monitor sends `$exit` when the pid dies. A bare
-  handle never sends `$state` and never announces methods, which is exactly how
-  the JS side tells it from a worker.
+```sh
+./start.sh
+```
 
-Both directions are exercised:
+It starts the live demo on `ws://127.0.0.1:8099` and the journal demo on
+`ws://127.0.0.1:8098`. In another terminal:
 
-- the root hands the client a worker at id 2; the client holds the reference,
-  sends it `PING`, and hears `PONG` addressed to id 2;
-- the client hands the root a process of its own at an odd id; the root answers
-  the reference's id with `HELLO`, and that process receives it.
+```js
+import { remoteClient, wsClientSpawner } from "posipaki/remote";
 
-A reference the client receives must be `holdRef()`-ed before subscribing: the
-client drops what nobody keeps.
+const live = remoteClient("live", wsClientSpawner("ws://127.0.0.1:8099"));
+const proc = await live.spawn({ start: 5 });
+await proc.ready();
 
-## Run
+proc.subscribe("state", () => console.log("state", proc.state));
+proc.subscribe("message", (m) => console.log("message", m));
 
-Everything: unit tests, then the four wire tests.
+proc.send({ type: "PING" });   // message { type: "PONG", count: 5 }
+```
+
+The actor also pushes a `TICK` every two seconds, which is the live half: the
+server speaks without being asked.
+
+## Writing an actor
+
+An actor is a module with three functions and an optional fourth:
+
+```erlang
+-module(my_actor).
+-behaviour(posipaki_actor).
+-export([init/1, handle/2, public/1]).
+
+init(Args) ->
+    #{count => maps:get(<<"start">>, Args, 0)}.
+
+public(State) ->
+    #{<<"count">> => maps:get(count, State)}.
+
+handle(#{<<"type">> := <<"PING">>}, State) ->
+    {State, [#{<<"type">> => <<"PONG">>, <<"count">> => maps:get(count, State)}]}.
+```
+
+Start a listener by hand:
+
+```erlang
+{ok, _} = posipaki_ws:start_link(#{name => live, port => 8099, actor => my_actor}).
+```
+
+or through the application:
+
+```erlang
+application:set_env(posipaki_ws, listeners,
+                    [#{name => live, port => 8099, actor => my_actor}]),
+application:ensure_all_started(posipaki_ws).
+```
+
+`init/1` is handed the arguments the client spawned with. `handle/2` is handed
+one message and answers with the new state and a list of messages to emit.
+`public/1` is what the client sees as `state` after it tunes in. `tick/1`, if
+exported, runs every two seconds and may emit on its own.
+
+## Plain Erlang processes
+
+A pid needs no behaviour. Put it in a value and it crosses as a process handle:
+
+```erlang
+{State, [#{<<"type">> => <<"pid">>, <<"pid">> => self()}]}
+```
+
+The client gets a process with `send`, `stop` and `wait`; it has no state. A
+message from that client arrives at the pid as
+
+```erlang
+{posipaki, Connection, FromName, Body}
+```
+
+and the process answers with `posipaki_ref:send(Connection, Ref, Body)`, where
+`Ref` is a process reference the body carried.
+
+Erlang terms are translated, not marked up: tuples become arrays, printable
+charlists become strings, and pids become handles. So `{"hi", self()}` arrives
+at posipaki as `["hi", <root handle>]`.
+
+## A durable actor with its authority in Erlang
+
+`demo_journal` is a spec — `filter/2`, `map/2`, `reduce/2`, `public/1` — and
+`posipaki_journal_srv` runs it as a shared log process. `posipaki_ws` serves
+`posipaki_journal_actor` for that process, which speaks the durable protocol.
+
+Starting it:
+
+```erlang
+{ok, _} = posipaki_journal_srv:start_link(demo_journal, #{name => posipaki_journal}),
+{ok, _} = posipaki_ws:start_link(#{name => journal, port => 8098,
+                                   actor => posipaki_journal_actor}).
+```
+
+Following it from JS:
+
+```js
+const journal = await remoteClient("journal", wsClientSpawner("ws://127.0.0.1:8098")).spawn({});
+await journal.ready();
+
+const follower = makeDurableProxyActor(spec, {
+  upstream: requesting(journal),
+  log: logFromProcess(journal),   // a read-only channel over the records it emits
+});
+```
+
+The full example — including the log channel and the spec — is
+[`test/durable.mjs`](test/durable.mjs). `test/conformance.mjs` runs the same
+requests against the Erlang authority and a JS one and compares every verdict
+and the final fold.
+
+## The same verbs for both kinds of process
+
+`posipaki_handle` gives an Erlang process one API for a local actor and for a
+reference to a posipaki process:
+
+```erlang
+Local = posipaki_handle:local(Connection, <<"echo">>),  % an actor we serve
+Far   = posipaki_handle:far(Connection, Ref),            % a posipaki process we were handed
+ok = posipaki_handle:subscribe(Local, self()),
+ok = posipaki_handle:send(Far, #{<<"type">> => <<"HELLO">>}),
+{ok, State} = posipaki_handle:state(Local).
+```
+
+Subscribers receive one event shape:
+
+```erlang
+{posipaki_event, {local, Id} | {far, Id}, {message, Body} | {state, State} | {exit, Code}}
+```
+
+`state/1` is immediate for a local actor. For a posipaki process the connection
+asks the far side for a snapshot and waits for it.
+
+## Tests
 
 ```sh
 ./test/run.sh
 ```
 
-By hand:
+Runs the eunit laws, then four wire tests: the live actor, process references
+both ways, the durable follower, and the cross-language conformance check. Each
+group gets its own Erlang VM and the script stops them on the way out.
 
-```sh
-./start.sh            # builds ebin/, starts both services
-bun test/client.mjs    # live counter
-bun test/refs.mjs      # process references both ways
-bun test/durable.mjs   # the Erlang durable authority, followed from JS
-bun test/conformance.mjs  # Erlang verdicts and folds vs the JS spec
-```
+The JS tests import posipaki from `$POSIPAKI_ROOT` (default
+`/home/muromec/src/posipaki`), so point that at a posipaki checkout if yours is
+elsewhere.
 
-`test/conformance.mjs` needs a fresh journal; `test/run.sh` gives each group its
-own VM.
+## What it does not do
 
-## The OTP application
-
-```erlang
-application:set_env(posipaki_ws, journal,
-                    #{name => posipaki_journal, spec => demo_journal}),
-application:set_env(posipaki_ws, listeners,
-                    [#{name => live, port => 8099, actor => demo_counter,
-                       workers => [{<<"echo">>, demo_echo}]}]),
-application:ensure_all_started(posipaki_ws).
-```
-
-A listener started by hand is the same thing:
-`posipaki_ws:start_link(#{name => live, port => 8099, actor => demo_counter,
-workers => [{<<"echo">>, demo_echo}]})`.
-
-## Left out on purpose
-
-No byte streams or blobs, no reflection calls, no fragmentation, no
-compression, no TLS, no admission check. A worker is spawned per connection, not
-shared. `$release` is not implemented. The point is the seam and the two
-authorities, not a complete implementation of the protocol.
+No streaming or blob values, no reflection calls, no TLS or admission check, and
+no fragmentation or compression. A worker is spawned per connection, not shared.
+`$release` is ignored. The protocol reference, including the id parity rule, is
+in [docs/protocol.md](docs/protocol.md).

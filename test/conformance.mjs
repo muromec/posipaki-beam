@@ -1,13 +1,7 @@
 // The two implementations of the same spec must agree: the same requests get
 // the same verdicts, and the two folds end at the same state.
 
-import { remoteClient, wsClientSpawner } from "/home/muromec/src/posipaki/dist/remote/index.js";
-import {
-  makeDurableActor,
-  makeDurableProxyActor,
-  logChannel,
-  requesting,
-} from "/home/muromec/src/posipaki/packages/durable-actor/dist/index.js";
+import { remoteClient, wsClientSpawner, makeDurableActor, makeDurableProxyActor, logChannel, requesting } from "./posipaki.mjs";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:8098";
 

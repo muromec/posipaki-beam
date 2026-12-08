@@ -1,7 +1,7 @@
 // Probe the Erlang side with posipaki's own client: spawn, read state,
 // send a message, hear a push, then stop.
 
-import { remoteClient, wsClientSpawner } from "/home/muromec/src/posipaki/dist/remote/index.js";
+import { remoteClient, wsClientSpawner } from "./posipaki.mjs";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:8099";
 const live = remoteClient("live", wsClientSpawner(url));

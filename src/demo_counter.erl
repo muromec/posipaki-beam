@@ -1,0 +1,44 @@
+%% The actor posipaki_ws serves in the first prototype: a small live counter.
+%%
+%% It answers two messages and says one thing on its own, which is the point:
+%% the tick is a push the far side never asked for, beyond the first tune.
+%%
+%%   {type: "PING"}            -> {type: "PONG", count}
+%%   {type: "ADD", n}          -> {type: "COUNT", count}
+%% and every TICK_MS while the far side asked for messages:
+%%                              {type: "TICK", count}
+
+-module(demo_counter).
+-export([init/1, public/1, handle/2, tick/1]).
+
+init(Args) ->
+    Start = maps:get(<<"start">>, Args, 0),
+    #{
+        count => Start,
+        pings => 0,
+        label => maps:get(<<"label">>, Args, <<"live">>)
+    }.
+
+public(St) ->
+    #{
+        <<"count">> => maps:get(count, St),
+        <<"pings">> => maps:get(pings, St),
+        <<"label">> => maps:get(label, St)
+    }.
+
+handle(Body, St) ->
+    case maps:get(<<"type">>, Body, undefined) of
+        <<"PING">> ->
+            Pings = maps:get(pings, St) + 1,
+            St2 = St#{pings => Pings},
+            {St2, [#{<<"type">> => <<"PONG">>, <<"count">> => maps:get(count, St2)}]};
+        <<"ADD">> ->
+            N = maps:get(<<"n">>, Body, 1),
+            St2 = St#{count => maps:get(count, St) + N},
+            {St2, [#{<<"type">> => <<"COUNT">>, <<"count">> => maps:get(count, St2)}]};
+        _ ->
+            {St, [#{<<"type">> => <<"UNKNOWN">>}]}
+    end.
+
+tick(St) ->
+    {St, [#{<<"type">> => <<"TICK">>, <<"count">> => maps:get(count, St)}]}.

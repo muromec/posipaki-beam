@@ -1,96 +1,94 @@
 # posipaki-beam
 
-Prototypes of Erlang/Elixir services that speak posipaki's own remote protocol.
-The library already has a client for Erlang's distribution protocol
-(`posipaki-erlang-bridge`); this is the other direction: a BEAM node that a JS
-posipaki client connects to as if the served actor were any other remote actor.
+Erlang services that speak posipaki's own remote protocol. The library already
+has a client for Erlang's distribution protocol (`posipaki-erlang-bridge`); this
+is the other direction: a BEAM node that a JS posipaki client connects to as if
+the served actor were any other remote actor. No changes were needed on the JS
+side.
 
-## Prototype 1: a live counter over ws/json.v1
+## Layout
 
-`src/posipaki_ws.erl` is a WebSocket server with no dependencies: HTTP upgrade,
-RFC 6455 framing, and the server half of posipaki's `json.v1` seam. It serves one
-actor per connection at id 0. `src/demo_counter.erl` is the actor: it answers
-`PING` and `ADD`, and pushes a `TICK` every two seconds.
+| file | what it is |
+| --- | --- |
+| `src/posipaki_actor.erl` | the behaviour a served actor implements: `init/1`, `handle/2`, `public/1`, optional `tick/1` |
+| `src/posipaki_ws.erl` | a listener: one port, one actor module, one connection process per client |
+| `src/posipaki_ws_conn.erl` | one connection: HTTP upgrade, RFC 6455 framing, and the server half of `ws/json.v1` |
+| `src/posipaki_journal.erl` | the behaviour a durable authority implements: `filter/2`, `map/2`, `reduce/2`, `public/1` |
+| `src/posipaki_journal_srv.erl` | a durable authority process: the log, the fold, the four rules |
+| `src/posipaki_journal_actor.erl` | the durable protocol (`ADD_RECORD`, `ATTACH`, `DETACH`) as a served actor |
+| `src/posipaki_ws_app.erl`, `_sup.erl` | the OTP application and supervisor |
+| `src/demo_counter.erl` | a live counter: answers PING/ADD, pushes TICK |
+| `src/demo_echo.erl` | a worker the root hands to the far side |
+| `src/demo_journal.erl` | the durable spec: add a positive number, never pass 100 |
 
-The client is unmodified posipaki:
-
-```js
-const live = remoteClient("live", wsClientSpawner("ws://127.0.0.1:8099"));
-const proc = await live.spawn({ start: 5 });
-proc.send({ type: "ADD", n: 3 });
-```
-
-### What it answers
+## The wire
 
 | frame | direction | meaning |
 | --- | --- | --- |
 | `$proto` | both | `json.v1` |
 | `$init` | client → Erlang | args, and the name the client calls this end |
 | `$tune` | client → Erlang | which of `state`, `message`, `exit` cross |
-| `$msg` | both | a message to the served actor, or one it emits |
-| `$stop` | client → Erlang | end the session |
+| `$msg` | both | a message to a served process, or one it emits |
+| `$stop` | client → Erlang | end a served process; on the root, end the session |
+| `$pause`, `$resume` | client → Erlang | stop or resume delivering messages |
 | `$r.methods` | Erlang → client | `[]`; there is no reflection surface yet |
-| `$state` | Erlang → client | the actor's public state |
-| `$exit` | Erlang → client | the session ended |
+| `$state` | Erlang → client | a process's public state |
+| `$exit` | Erlang → client | a process ended |
 
-### Run it
+A process reference crosses as `{"$p":{"id":Id,"pname":Name}}`. The two sides
+number from one space split by parity — the server takes the even ids, the
+client the odd ones — so an id names one process on the connection, and the
+parity says which side holds it. The root is id 0.
 
-```sh
-erlc -o src src/*.erl
-erl -noshell -pa src -eval 'posipaki_ws:start(), receive stop -> ok end.'
-# in another terminal
-bun test/client.mjs
-```
+Both directions are exercised:
 
-The four checks pass: state on tune, PING/PONG, ADD moving the state, and a TICK
-the client never asked for.
+- the root hands the client a worker at id 2; the client holds the reference,
+  sends it `PING`, and hears `PONG` addressed to id 2;
+- the client hands the root a process of its own at an odd id; the root answers
+  the reference's id with `HELLO`, and that process receives it.
 
-### Left out on purpose
+A reference the client receives must be `holdRef()`-ed before subscribing: the
+client drops what nobody keeps.
 
-No byte streams, no process references beyond the root, no reflection calls, no
-fragmentation, no compression, no TLS, no cookie or admission check. `$pause`
-drops messages; `$resume` restores them. The point is the seam, not a complete
-implementation of it.
+## Run
 
-## Prototype 2: the durable authority on the BEAM
-
-`src/demo_journal.erl` is a durable-actor authority whose log, filter and fold
-live in Erlang. A JS `makeDurableProxyActor` is the follower; it holds no
-authority, sends `ADD_RECORD`, and folds the records the journal emits.
-
-The journal is one registered Erlang process shared by every connection. A
-connection only holds its pid, so a second follower that attaches later reads
-the history from the BEAM — the same split `makeDurableActor` draws between the
-authority and the connection that serves it.
-
-`test/durable.mjs` builds the follower's log channel over the remote actor's
-messages, then checks:
-
-- a request is written and folded (count 5);
-- a negative number is refused by the Erlang filter, with its reason;
-- a request that would pass 100 is refused as full;
-- a second connection's follower gets the history from Erlang.
-
-### Run both
+Everything: unit tests, then the four wire tests.
 
 ```sh
-erlc -o src src/*.erl
-erl -noshell -pa src -eval \
-  'posipaki_ws:start(#{port => 8099, actor => demo_counter}),
-   posipaki_ws:start(#{port => 8098, actor => demo_journal}),
-   receive stop -> ok end.'
-bun test/client.mjs    # prototype 1
-bun test/durable.mjs   # prototype 2
+./test/run.sh
 ```
 
-## What this suggests for a library
+By hand:
 
-The wire half (`posipaki_ws`) is generic: an Erlang behaviour with
-`init/1`, `handle/2`, `public/1` would make it reusable, and an Elixir wrapper
-around that behaviour would be thin. The durable half is a second behaviour:
-an authority process that owns a record log and answers `ADD_RECORD`. Both are
-independent of the demo actors, which are the only things written for this
-prototype.
+```sh
+./start.sh            # builds ebin/, starts both services
+bun test/client.mjs    # live counter
+bun test/refs.mjs      # process references both ways
+bun test/durable.mjs   # the Erlang durable authority, followed from JS
+bun test/conformance.mjs  # Erlang verdicts and folds vs the JS spec
+```
 
-The seam is small — six frames in, four out — and the JS side needed no
-changes at all. That is the part worth keeping.
+`test/conformance.mjs` needs a fresh journal; `test/run.sh` gives each group its
+own VM.
+
+## The OTP application
+
+```erlang
+application:set_env(posipaki_ws, journal,
+                    #{name => posipaki_journal, spec => demo_journal}),
+application:set_env(posipaki_ws, listeners,
+                    [#{name => live, port => 8099, actor => demo_counter,
+                       workers => [{<<"echo">>, demo_echo}]}]),
+application:ensure_all_started(posipaki_ws).
+```
+
+A listener started by hand is the same thing:
+`posipaki_ws:start_link(#{name => live, port => 8099, actor => demo_counter,
+workers => [{<<"echo">>, demo_echo}]})`.
+
+## Left out on purpose
+
+No byte streams or blobs, no reflection calls, no fragmentation, no
+compression, no TLS, no admission check. A worker is spawned per connection, not
+shared. `$release` is not implemented. The point is the seam and the two
+authorities, not a complete implementation of the protocol.

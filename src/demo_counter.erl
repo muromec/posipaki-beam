@@ -9,6 +9,7 @@
 %%                              {type: "TICK", count}
 
 -module(demo_counter).
+-behaviour(posipaki_actor).
 -export([init/1, public/1, handle/2, tick/1]).
 
 init(Args) ->
@@ -36,6 +37,22 @@ handle(Body, St) ->
             N = maps:get(<<"n">>, Body, 1),
             St2 = St#{count => maps:get(count, St) + N},
             {St2, [#{<<"type">> => <<"COUNT">>, <<"count">> => maps:get(count, St2)}]};
+        <<"WORKER">> ->
+            %% The connection turns this marker into a process reference to the
+            %% worker the listener configured under that name.
+            {St, [#{<<"type">> => <<"WORKER">>, <<"worker">> => {hand_out, <<"echo">>}}]};
+        <<"HERE">> ->
+            %% The body carries a process the far side handed us; send it a
+            %% message addressed to that process.
+            case maps:get(<<"helper">>, Body, undefined) of
+                {far, Id, _Pname} = Helper ->
+                    {St, [
+                        #{<<"type">> => <<"HAS_HELPER">>, <<"id">> => Id},
+                        {send_to, Helper, #{<<"type">> => <<"HELLO">>}}
+                    ]};
+                _ ->
+                    {St, [#{<<"type">> => <<"NO_HELPER">>}]}
+            end;
         _ ->
             {St, [#{<<"type">> => <<"UNKNOWN">>}]}
     end.

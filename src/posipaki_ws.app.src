@@ -1,0 +1,11 @@
+{application, posipaki_ws,
+ [{description, "posipaki remote actors over WebSocket, served from Erlang"},
+  {vsn, "0.1.0"},
+  {registered, [posipaki_ws_sup]},
+  {applications, [kernel, stdlib, crypto]},
+  {mod, {posipaki_ws_app, []}},
+  {env, [
+      {journal, undefined},
+      {listeners, []}
+  ]}
+ ]}.

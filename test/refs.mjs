@@ -1,0 +1,69 @@
+// Process references both ways: the Erlang root hands the JS side a worker,
+// and the JS side hands the Erlang root a process of its own.
+
+import { remoteClient, wsClientSpawner } from "/home/muromec/src/posipaki/dist/remote/index.js";
+import { defineActor } from "/home/muromec/src/posipaki/dist/index.js";
+
+const url = process.argv[2] ?? "ws://127.0.0.1:8099";
+const sleep = (ms) => Bun.sleep(ms);
+
+async function until(predicate, ms = 3000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await sleep(20);
+  }
+  return false;
+}
+
+const ok = (label, cond) => console.log(cond ? `ok   ${label}` : `FAIL ${label}`);
+
+const live = remoteClient("live", wsClientSpawner(url));
+const root = await live.spawn({});
+await root.ready();
+
+const messages = [];
+root.subscribe("message", (message) => messages.push(message));
+
+// ── Erlang → JS: the root hands over a worker ───────────────────────────────
+root.send({ type: "WORKER" });
+const hasWorker = await until(() => messages.some((m) => m.type === "WORKER"));
+const handed = messages.find((m) => m.type === "WORKER")?.worker;
+ok("the root handed out a process reference", hasWorker && typeof handed?.send === "function");
+ok("the worker's id is the server's (even)", handed?.ref?.id === 2);
+console.log("worker", handed?.pname, handed?.ref?.id);
+
+const pongs = [];
+// A reference that crossed is nobody's to hear until this side keeps it.
+handed.holdRef();
+handed.subscribe("message", (message) => pongs.push(message));
+handed.send({ type: "PING" });
+ok("the handed-out process answers", await until(() => pongs.some((m) => m.type === "PONG")));
+
+// ── JS → Erlang: the root is handed a process of ours ───────────────────────
+const helperDefinition = defineActor({
+  name: "helper",
+  setup: () => ({ hellos: 0 }),
+  handlers: {
+    HELLO() {
+      this.state.hellos += 1;
+    },
+  },
+});
+const helper = await helperDefinition.spawn(null);
+await helper.ready();
+
+root.send({ type: "HERE", helper });
+const hasHelper = await until(() => messages.some((m) => m.type === "HAS_HELPER"));
+const helperId = messages.find((m) => m.type === "HAS_HELPER")?.id;
+ok("the Erlang side read our process reference", hasHelper);
+ok("our process's id is ours (odd)", typeof helperId === "number" && helperId % 2 === 1);
+console.log("helper id", helperId);
+
+ok("the Erlang side sent to our process", await until(() => helper.state?.hellos === 1));
+
+root.stop();
+handed.releaseRef();
+helper.send({ type: "STOP" });
+await sleep(200);
+process.exit(0);

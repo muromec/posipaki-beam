@@ -15,7 +15,7 @@ const spec = {
     request.n > 0 && (state?.count ?? 0) + request.n <= 100
       ? { pass: true }
       : { refuse: request.n > 0 ? "the journal is full" : "n must be positive" },
-  map: (_state, request) => ({ id: `local-${request.n}`, n: request.n }),
+  map: (_state, request) => ({ n: request.n }),
   reduce: (state, record) => ({ count: (state?.count ?? 0) + record.n }),
   diff: (before, after) => [
     { n: after.count - (before?.count ?? 0) },

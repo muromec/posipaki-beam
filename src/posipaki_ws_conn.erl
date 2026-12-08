@@ -1,0 +1,514 @@
+%% One connection: the WebSocket upgrade and the server half of ws/json.v1.
+%%
+%% The connection serves a root actor at id 0 and any workers its listener
+%% configured at the even ids above it.  Both kinds are posipaki_actor modules;
+%% the root is one, each worker is one.
+%%
+%% Process references cross this way, and the parity says whose they are: the
+%% server numbers even, the client odd, so an id names one process on the whole
+%% connection.  A process of ours crosses as `{"$p":{"id":Id,"pname":Name}}` and
+%% frames addressed to that id come back here; a reference from the client is
+%% kept as `{far, Id, Pname}` and a frame to it goes out as `$msg`.
+%%
+%% An actor hands a worker over by putting `{hand_out, Name}` in a value, and
+%% sends to a process the far side handed it with `{send_to, Ref, Body}` in its
+%% list of messages.
+
+-module(posipaki_ws_conn).
+-export([starting/3]).
+
+-define(WS_GUID, <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>).
+-define(TICK_MS, 2000).
+
+-record(proc, {
+    id,
+    name,
+    module,
+    state,
+    kinds = #{},            %% stream kind => true
+    paused = false
+}).
+
+-record(st, {
+    sock,
+    root,                   %% #proc{} at id 0
+    mine = #{},             %% id => #proc{}
+    theirs = #{},           %% id => {far, Id, Pname}
+    next_id = 2,
+    phase = proto,          %% proto | init | serving
+    buf = <<>>
+}).
+
+%% Spawned by the acceptor, which then hands the socket over and says `go`.
+starting(Sock, Actor, Workers) ->
+    receive
+        go -> session(Sock, Actor, Workers)
+    end.
+
+session(Sock, Actor, Workers) ->
+    case upgrade(Sock) of
+        {ok, _Headers} ->
+            send_json(Sock, #{<<"$proto">> => <<"json.v1">>}),
+            erlang:send_after(?TICK_MS, self(), tick),
+            inet:setopts(Sock, [{active, true}]),
+            loop(#st{sock = Sock, root = #proc{id = 0, module = Actor, state = undefined},
+                      mine = #{0 => #proc{id = 0, module = Actor, state = undefined}},
+                      next_id = 2},
+                 Workers);
+        {error, Why} ->
+            io:format("posipaki_ws: upgrade refused: ~p~n", [Why]),
+            gen_tcp:close(Sock)
+    end.
+
+%% ── the HTTP upgrade ───────────────────────────────────────────────────────
+
+upgrade(Sock) ->
+    case read_headers(Sock, <<>>) of
+        {ok, Request} ->
+            case header(<<"sec-websocket-key">>, Request) of
+                undefined ->
+                    gen_tcp:send(Sock, <<"HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n">>),
+                    {error, no_key};
+                Key ->
+                    Accept = base64:encode(crypto:hash(sha, <<Key/binary, ?WS_GUID/binary>>)),
+                    Response = [
+                        <<"HTTP/1.1 101 Switching Protocols\r\n">>,
+                        <<"upgrade: websocket\r\n">>,
+                        <<"connection: Upgrade\r\n">>,
+                        <<"sec-websocket-accept: ">>, Accept, <<"\r\n\r\n">>
+                    ],
+                    ok = gen_tcp:send(Sock, Response),
+                    {ok, Request}
+            end;
+        {error, Why} ->
+            {error, Why}
+    end.
+
+read_headers(Sock, Acc) when byte_size(Acc) < 16384 ->
+    case binary:match(Acc, <<"\r\n\r\n">>) of
+        {Pos, 4} ->
+            {ok, binary:part(Acc, 0, Pos)};
+        nomatch ->
+            case gen_tcp:recv(Sock, 0, 5000) of
+                {ok, Data} -> read_headers(Sock, <<Acc/binary, Data/binary>>);
+                {error, Why} -> {error, Why}
+            end
+    end;
+read_headers(_Sock, _Acc) ->
+    {error, headers_too_large}.
+
+%% One header of an HTTP request, its name lowercased.
+header(Name, Request) ->
+    header_lines(Name, binary:split(Request, <<"\r\n">>, [global])).
+
+header_lines(_Name, []) ->
+    undefined;
+header_lines(Name, [Line | Rest]) ->
+    case binary:split(Line, <<":">>) of
+        [K, V] ->
+            case string:lowercase(K) of
+                Name -> trim(V);
+                _ -> header_lines(Name, Rest)
+            end;
+        _ ->
+            header_lines(Name, Rest)
+    end.
+
+trim(Bin) ->
+    string:trim(Bin, both, [32, 9]).
+
+%% ── the frame loop ─────────────────────────────────────────────────────────
+
+%% The worker table is session state, made with the root's own start.
+loop(St, Workers) ->
+    case parse_frame(St#st.buf) of
+        {ok, Op, Payload, Rest} ->
+            case ws_frame(Op, Payload, St#st{buf = Rest}, Workers) of
+                {ok, St2} -> loop(St2, Workers);
+                stop -> ws_close(St)
+            end;
+        more ->
+            receive
+                {tcp, _Sock, Data} ->
+                    loop(St#st{buf = <<(St#st.buf)/binary, Data/binary>>}, Workers);
+                {tcp_closed, _Sock} ->
+                    ok;
+                {tcp_error, _Sock, _} ->
+                    ok;
+                tick ->
+                    case on_tick(St, Workers) of
+                        {ok, St2} -> loop(St2, Workers);
+                        stop -> ws_close(St)
+                    end
+            end
+    end.
+
+%% ── WebSocket frames ───────────────────────────────────────────────────────
+
+parse_frame(<<_Fin:1, _Rsv:3, Op:4, _Mask:1, 0:7, Rest/binary>>) ->
+    {ok, Op, <<>>, Rest};
+parse_frame(<<_Fin:1, _Rsv:3, Op:4, Mask:1, 126:7, Len:16/big, Rest/binary>>) ->
+    payload(Op, Mask, Len, Rest);
+parse_frame(<<_Fin:1, _Rsv:3, Op:4, Mask:1, 127:7, Len:64/big, Rest/binary>>) ->
+    payload(Op, Mask, Len, Rest);
+parse_frame(<<_Fin:1, _Rsv:3, Op:4, Mask:1, Len:7, Rest/binary>>) ->
+    payload(Op, Mask, Len, Rest);
+parse_frame(_) ->
+    more.
+
+payload(Op, 1, Len, Rest) when byte_size(Rest) >= 4 + Len ->
+    <<MaskKey:4/binary, Masked:Len/binary, Tail/binary>> = Rest,
+    {ok, Op, unmask(Masked, MaskKey), Tail};
+payload(Op, 0, Len, Rest) when byte_size(Rest) >= Len ->
+    <<Data:Len/binary, Tail/binary>> = Rest,
+    {ok, Op, Data, Tail};
+payload(_Op, _Mask, _Len, _Rest) ->
+    more.
+
+unmask(Data, Key) ->
+    unmask(Data, Key, <<>>).
+unmask(<<>>, _Key, Acc) -> Acc;
+unmask(<<Byte, Rest/binary>>, <<K, KeyRest/binary>>, Acc) ->
+    unmask(Rest, <<KeyRest/binary, K>>, <<Acc/binary, (Byte bxor K)>>).
+
+ws_frame(8, _Payload, St, _Workers) ->          %% close
+    _ = ws_send(St#st.sock, 8, <<>>),
+    stop;
+ws_frame(9, Payload, St, _Workers) ->           %% ping
+    _ = ws_send(St#st.sock, 10, Payload),
+    {ok, St};
+ws_frame(10, _Payload, St, _Workers) ->         %% pong
+    {ok, St};
+ws_frame(1, Payload, St, Workers) ->            %% text
+    case handle_json(Payload, St, Workers) of
+        {ok, St2, _W} -> {ok, St2};
+        stop -> stop
+    end;
+ws_frame(_Op, _Payload, St, _Workers) ->        %% binary and the rest: nothing here
+    {ok, St}.
+
+ws_send(Sock, Op, Payload) ->
+    Len = byte_size(Payload),
+    Header =
+        if
+            Len < 126 -> <<1:1, 0:3, Op:4, 0:1, Len:7>>;
+            Len < 65536 -> <<1:1, 0:3, Op:4, 0:1, 126:7, Len:16/big>>;
+            true -> <<1:1, 0:3, Op:4, 0:1, 127:7, Len:64/big>>
+        end,
+    gen_tcp:send(Sock, [Header, Payload]).
+
+ws_close(St) ->
+    _ = ws_send(St#st.sock, 8, <<>>),
+    gen_tcp:close(St#st.sock).
+
+%% ── the protocol ───────────────────────────────────────────────────────────
+
+handle_json(Payload, St, Workers) ->
+    try json:decode(Payload) of
+        Frame when is_map(Frame) -> dispatch(Frame, St, Workers);
+        _Other -> bad(<<"a frame is one JSON object">>, St, Workers)
+    catch
+        _:_ -> bad(<<"the frame was not JSON">>, St, Workers)
+    end.
+
+bad(Reason, St, Workers) ->
+    send_json(St#st.sock, #{<<"$bad">> => #{<<"reason">> => Reason}}),
+    {ok, St, Workers}.
+
+dispatch(Frame, #st{phase = proto} = St, Workers) ->
+    case maps:get(<<"$proto">>, Frame, undefined) of
+        <<"json.v1">> -> {ok, St#st{phase = init}, Workers};
+        Other ->
+            send_json(St#st.sock, #{<<"$error">> => <<"expected $proto json.v1">>}),
+            io:format("posipaki_ws: peer spoke ~p~n", [Other]),
+            stop
+    end;
+dispatch(Frame, #st{phase = init} = St0, Workers) ->
+    case maps:get(<<"$init">>, Frame, undefined) of
+        Init when is_map(Init) ->
+            Args = maps:without([<<"rootName">>, <<"parentName">>, <<"parentIdName">>], Init),
+            RootName = maps:get(<<"rootName">>, Init, <<"live">>),
+            %% The workers are this connection's, spawned with the root.
+            {St1, _Names} = spawn_workers(Workers, St0),
+            Root = (St1#st.root)#proc{name = RootName},
+            RootState = (Root#proc.module):init(Args),
+            Root2 = Root#proc{state = RootState},
+            St = St1#st{root = Root2, mine = maps:put(0, Root2, St1#st.mine)},
+            %% The root crossed: it is numbered, and what it can answer is said
+            %% before anything about it.  There is no reflection surface here.
+            send_json(St#st.sock, #{<<"$r.methods">> => [], <<"to">> => 0}),
+            {ok, St#st{phase = serving}, Workers};
+        _ ->
+            bad(<<"expected $init">>, St0, Workers)
+    end;
+dispatch(Frame, #st{phase = serving} = St, Workers) ->
+    case maps:get(<<"to">>, Frame, undefined) of
+        undefined -> {ok, St, Workers};
+        To -> control(To, Frame, St, Workers)
+    end.
+
+control(To, Frame, St, Workers) ->
+    case maps:is_key(<<"$tune">>, Frame) of
+        true -> tune(To, Frame, St, Workers);
+        false ->
+            case maps:is_key(<<"$msg">>, Frame) of
+                true -> message(To, Frame, St, Workers);
+                false ->
+                    case maps:is_key(<<"$stop">>, Frame) of
+                        true -> stop_proc(To, St, Workers);
+                        false ->
+                            case maps:is_key(<<"$pause">>, Frame) of
+                                true -> pause(To, true, St, Workers);
+                                false ->
+                                    case maps:is_key(<<"$resume">>, Frame) of
+                                        true -> pause(To, false, St, Workers);
+                                        false -> {ok, St, Workers}
+                                    end
+                            end
+                    end
+            end
+    end.
+
+tune(To, Frame, St, Workers) ->
+    case fetch(To, St) of
+        none ->
+            {ok, St, Workers};
+        Proc ->
+            Body = maps:get(<<"$tune">>, Frame, #{}),
+            Streams = maps:get(<<"streams">>, Body, []),
+            Proc2 = Proc#proc{kinds = maps:from_list([{K, true} || K <- Streams])},
+            St2 = store(Proc2, St),
+            case maps:is_key(<<"state">>, Proc2#proc.kinds) of
+                true -> say_state(Proc2, St2, Workers);
+                false -> {ok, St2, Workers}
+            end
+    end.
+
+message(To, Frame, St, Workers) ->
+    case fetch(To, St) of
+        none ->
+            {ok, St, Workers};
+        #proc{paused = true} ->
+            {ok, St, Workers};
+        Proc ->
+            {Body0, St1} = decode_value(maps:get(<<"body">>, maps:get(<<"$msg">>, Frame, #{}), #{}), St),
+            Result = try (Proc#proc.module):handle(Body0, Proc#proc.state) catch _:_ -> error end,
+            case Result of
+                {NewState, Emitted} when is_list(Emitted) ->
+                    Proc2 = Proc#proc{state = NewState},
+                    St2 = store(Proc2, St1),
+                    St3 = emit_all(Proc2, Emitted, St2, Workers),
+                    case NewState =:= Proc#proc.state of
+                        true -> {ok, St3, Workers};
+                        false -> maybe_state(Proc2, St3, Workers)
+                    end;
+                _Other ->
+                    say_message(To, #{<<"type">> => <<"ERROR">>,
+                                      <<"reason">> => <<"the actor refused the message">>},
+                                St1, Workers),
+                    {ok, St1, Workers}
+            end
+    end.
+
+pause(To, Paused, St, Workers) ->
+    case fetch(To, St) of
+        none -> {ok, St, Workers};
+        Proc -> {ok, store(Proc#proc{paused = Paused}, St), Workers}
+    end.
+
+stop_proc(To, St, Workers) ->
+    case fetch(To, St) of
+        none ->
+            {ok, St, Workers};
+        Proc ->
+            St1 = case maps:is_key(<<"exit">>, Proc#proc.kinds) of
+                true ->
+                    Public = (Proc#proc.module):public(Proc#proc.state),
+                    send_json(St#st.sock, #{<<"$exit">> => #{<<"code">> => 0, <<"state">> => Public},
+                                            <<"to">> => To}),
+                    St;
+                false -> St
+            end,
+            case To of
+                0 ->
+                    stop;                              % the root's end is the session's
+                _ ->
+                    {ok, St1#st{mine = maps:remove(To, St1#st.mine)}, Workers}
+            end
+    end.
+
+fetch(To, St) ->
+    maps:get(To, St#st.mine, none).
+
+store(Proc, St) ->
+    St#st{mine = maps:put(Proc#proc.id, Proc, St#st.mine),
+          root = case Proc#proc.id of 0 -> Proc; _ -> St#st.root end}.
+
+%% ── workers ────────────────────────────────────────────────────────────────
+
+spawn_workers(Workers, St) ->
+    lists:foldl(
+        fun({Name, Mod}, {StAcc, Names}) ->
+            Id = StAcc#st.next_id,
+            Proc = #proc{id = Id, name = Name, module = Mod, state = Mod:init(#{})},
+            {StAcc#st{next_id = Id + 2, mine = maps:put(Id, Proc, StAcc#st.mine)},
+             Names#{Name => Id}}
+        end,
+        {St, #{}},
+        Workers
+    ).
+
+hand_out(Name, St) ->
+    case [Id || #proc{id = Id, name = N} <- maps:values(St#st.mine), N =:= Name] of
+        [Id | _] -> Id;
+        [] -> undefined
+    end.
+
+%% ── what an actor emits ────────────────────────────────────────────────────
+
+emit_all(Proc, Emitted, St, Workers) ->
+    lists:foldl(
+        fun(Emission, StAcc) ->
+            case Emission of
+                {send_to, {far, Id, _Pname}, Body} ->
+                    {Body2, St2} = encode_value(Body, StAcc),
+                    say_message(Id, Body2, St2, Workers),
+                    St2;
+                Body when is_map(Body) ->
+                    {Body2, St2} = encode_value(Body, StAcc),
+                    say_message(Proc#proc.id, Body2, St2, Workers),
+                    St2;
+                _Other ->
+                    StAcc
+            end
+        end,
+        St,
+        Emitted
+    ).
+
+say_message(To, Body, St, _Workers) ->
+    send_json(St#st.sock, #{
+        <<"$msg">> => #{<<"fromName">> => from_name(To, St), <<"body">> => Body},
+        <<"to">> => To
+    }),
+    St.
+
+from_name(To, St) ->
+    case maps:get(To, St#st.mine, none) of
+        #proc{name = Name} when Name =/= undefined -> Name;
+        _ -> <<"live">>
+    end.
+
+maybe_state(#proc{kinds = Kinds} = Proc, St, Workers) ->
+    case maps:is_key(<<"state">>, Kinds) of
+        true -> say_state(Proc, St, Workers);
+        false -> {ok, St, Workers}
+    end.
+
+say_state(Proc, St, Workers) ->
+    Public = (Proc#proc.module):public(Proc#proc.state),
+    send_json(St#st.sock, #{<<"$state">> => Public, <<"to">> => Proc#proc.id}),
+    {ok, St, Workers}.
+
+on_tick(St, Workers) ->
+    erlang:send_after(?TICK_MS, self(), tick),
+    Procs = maps:values(St#st.mine),
+    lists:foldl(
+        fun(Proc, {ok, StAcc, W}) ->
+            case Proc#proc.paused =:= false
+                 andalso maps:is_key(<<"message">>, Proc#proc.kinds)
+                 andalso erlang:function_exported(Proc#proc.module, tick, 1) of
+                true ->
+                    Tick = try (Proc#proc.module):tick(Proc#proc.state) catch _:_ -> error end,
+                    case Tick of
+                        {NewState, Emitted} when is_list(Emitted) ->
+                            Proc2 = Proc#proc{state = NewState},
+                            St2 = store(Proc2, StAcc),
+                            St3 = emit_all(Proc2, Emitted, St2, W),
+                            {ok, St3, W};
+                        _ ->
+                            {ok, StAcc, W}
+                    end;
+                false ->
+                    {ok, StAcc, W}
+            end
+        end,
+        {ok, St, Workers},
+        Procs
+    ).
+
+%% ── values: process references both ways ───────────────────────────────────
+
+decode_value(Value, St) when is_map(Value) ->
+    case maps:get(<<"$p">>, Value, undefined) of
+        #{<<"id">> := Id, <<"pname">> := Pname} when is_integer(Id) ->
+            resolve_ref(Id, Pname, St);
+        _ ->
+            {Mapped, St2} = maps:fold(
+                fun(K, V, {Acc, StAcc}) ->
+                    {V2, StNext} = decode_value(V, StAcc),
+                    {maps:put(K, V2, Acc), StNext}
+                end,
+                {#{}, St},
+                Value
+            ),
+            {Mapped, St2}
+    end;
+decode_value(Value, St) when is_list(Value) ->
+    {Out, St2} = lists:foldl(
+        fun(V, {Acc, StAcc}) ->
+            {V2, StNext} = decode_value(V, StAcc),
+            {[V2 | Acc], StNext}
+        end,
+        {[], St},
+        Value
+    ),
+    {lists:reverse(Out), St2};
+decode_value(Value, St) ->
+    {Value, St}.
+
+resolve_ref(Id, Pname, St) ->
+    case maps:get(Id, St#st.mine, none) of
+        none ->
+            Far = {far, Id, Pname},
+            {Far, St#st{theirs = maps:put(Id, Far, St#st.theirs)}};
+        _Proc ->
+            {{local, Id, Pname}, St}
+    end.
+
+encode_value(Value, St) when is_map(Value) ->
+    {Mapped, St2} = maps:fold(
+        fun(K, V, {Acc, StAcc}) ->
+            {V2, StNext} = encode_value(V, StAcc),
+            {maps:put(K, V2, Acc), StNext}
+        end,
+        {#{}, St},
+        Value
+    ),
+    {Mapped, St2};
+encode_value({hand_out, Name}, St) ->
+    case hand_out(Name, St) of
+        undefined ->
+            {null, St};
+        Id ->
+            {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Name}}, St}
+    end;
+encode_value({far, Id, Pname}, St) ->
+    {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Pname}}, St};
+encode_value({local, Id, Pname}, St) ->
+    {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Pname}}, St};
+encode_value(Value, St) when is_list(Value) ->
+    {Out, St2} = lists:foldl(
+        fun(V, {Acc, StAcc}) ->
+            {V2, StNext} = encode_value(V, StAcc),
+            {[V2 | Acc], StNext}
+        end,
+        {[], St},
+        Value
+    ),
+    {lists:reverse(Out), St2};
+encode_value(Value, St) ->
+    {Value, St}.
+
+send_json(Sock, Frame) ->
+    ws_send(Sock, 1, iolist_to_binary(json:encode(Frame))).

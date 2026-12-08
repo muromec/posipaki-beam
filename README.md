@@ -51,3 +51,46 @@ No byte streams, no process references beyond the root, no reflection calls, no
 fragmentation, no compression, no TLS, no cookie or admission check. `$pause`
 drops messages; `$resume` restores them. The point is the seam, not a complete
 implementation of it.
+
+## Prototype 2: the durable authority on the BEAM
+
+`src/demo_journal.erl` is a durable-actor authority whose log, filter and fold
+live in Erlang. A JS `makeDurableProxyActor` is the follower; it holds no
+authority, sends `ADD_RECORD`, and folds the records the journal emits.
+
+The journal is one registered Erlang process shared by every connection. A
+connection only holds its pid, so a second follower that attaches later reads
+the history from the BEAM — the same split `makeDurableActor` draws between the
+authority and the connection that serves it.
+
+`test/durable.mjs` builds the follower's log channel over the remote actor's
+messages, then checks:
+
+- a request is written and folded (count 5);
+- a negative number is refused by the Erlang filter, with its reason;
+- a request that would pass 100 is refused as full;
+- a second connection's follower gets the history from Erlang.
+
+### Run both
+
+```sh
+erlc -o src src/*.erl
+erl -noshell -pa src -eval \
+  'posipaki_ws:start(#{port => 8099, actor => demo_counter}),
+   posipaki_ws:start(#{port => 8098, actor => demo_journal}),
+   receive stop -> ok end.'
+bun test/client.mjs    # prototype 1
+bun test/durable.mjs   # prototype 2
+```
+
+## What this suggests for a library
+
+The wire half (`posipaki_ws`) is generic: an Erlang behaviour with
+`init/1`, `handle/2`, `public/1` would make it reusable, and an Elixir wrapper
+around that behaviour would be thin. The durable half is a second behaviour:
+an authority process that owns a record log and answers `ADD_RECORD`. Both are
+independent of the demo actors, which are the only things written for this
+prototype.
+
+The seam is small — six frames in, four out — and the JS side needed no
+changes at all. That is the part worth keeping.

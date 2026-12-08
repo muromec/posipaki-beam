@@ -287,7 +287,7 @@ message(Frame, St) ->
     Actor = St#st.actor,
     Result = try Actor:handle(Body, St#st.astate) catch _:_ -> error end,
     case Result of
-        {NewState, Msgs} when is_map(NewState), is_list(Msgs) ->
+        {NewState, Msgs} when is_list(Msgs) ->
             St2 = St#st{astate = NewState},
             lists:foreach(fun(M) -> say_message(M, St2) end, Msgs),
             case NewState =:= St#st.astate of
@@ -306,7 +306,7 @@ on_tick(St) ->
         true ->
             Tick = try St#st.actor:tick(St#st.astate) catch _:_ -> error end,
             case Tick of
-                {NewState, Msgs} when is_map(NewState), is_list(Msgs) ->
+                {NewState, Msgs} when is_list(Msgs) ->
                     St2 = St#st{astate = NewState},
                     lists:foreach(fun(M) -> say_message(M, St2) end, Msgs),
                     maybe_state(St2);

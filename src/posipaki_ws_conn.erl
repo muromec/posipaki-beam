@@ -37,6 +37,7 @@
     theirs = #{},           %% id => {far, Id, Pname}
     next_id = 2,
     announced = #{},        %% id => true: what this connection has said it can answer
+    pids = #{},             %% pid => id: a pid handed out once keeps its number
     phase = proto,          %% proto | init | serving
     buf = <<>>
 }).
@@ -153,7 +154,8 @@ loop(St, Workers) ->
                             end,
                             loop(St1#st{
                                 mine = maps:remove(Proc#proc.id, St1#st.mine),
-                                announced = maps:remove(Proc#proc.id, St1#st.announced)
+                                announced = maps:remove(Proc#proc.id, St1#st.announced),
+                                pids = remove_pid(_Pid, St1#st.pids)
                             }, Workers)
                     end;
                 {posipaki_send, {far, Id, _Pname}, Body} ->
@@ -403,6 +405,9 @@ hand_out(Name, St) ->
         [] -> undefined
     end.
 
+remove_pid(Pid, Pids) ->
+    maps:filter(fun(P, _Id) -> P =/= Pid end, Pids).
+
 %% ── what an actor emits ────────────────────────────────────────────────────
 
 emit_all(Proc, Emitted, St, Workers) ->
@@ -567,7 +572,31 @@ encode_value({far, Id, Pname}, St) ->
     {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Pname}}, St};
 encode_value({local, Id, Pname}, St) ->
     {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Pname}}, St};
+%% A tuple is an array: JSON has no tuple, and this is the mapping an Erlang
+%% caller expects when it writes a pair.
+encode_value(Value, St) when is_tuple(Value) ->
+    encode_value(tuple_to_list(Value), St);
+%% A pid is a handle: number it, monitor it, and send the reference.  The
+%% connection's own pid is the root, already numbered 0.
+encode_value(Pid, St) when is_pid(Pid) ->
+    case Pid =:= self() of
+        true ->
+            Root = St#st.root,
+            {#{<<"$p">> => #{<<"id">> => 0, <<"pname">> => Root#proc.name}}, St};
+        false ->
+            number_pid(Pid, St)
+    end;
 encode_value(Value, St) when is_list(Value) ->
+    case Value =/= [] andalso io_lib:printable_unicode_list(Value) of
+        true ->
+            {unicode:characters_to_binary(Value), St};
+        false ->
+            encode_list(Value, St)
+    end;
+encode_value(Value, St) ->
+    {Value, St}.
+
+encode_list(Value, St) ->
     {Out, St2} = lists:foldl(
         fun(V, {Acc, StAcc}) ->
             {V2, StNext} = encode_value(V, StAcc),
@@ -576,9 +605,24 @@ encode_value(Value, St) when is_list(Value) ->
         {[], St},
         Value
     ),
-    {lists:reverse(Out), St2};
-encode_value(Value, St) ->
-    {Value, St}.
+    {lists:reverse(Out), St2}.
+
+%% A pid handed out once keeps its id and its monitor.
+number_pid(Pid, St) ->
+    case maps:get(Pid, St#st.pids, undefined) of
+        undefined ->
+            Id = St#st.next_id,
+            _Mon = erlang:monitor(process, Pid),
+            Proc = #proc{id = Id, name = <<"pid">>, kind = {bare, Pid}},
+            Ref = #{<<"$p">> => #{<<"id">> => Id, <<"pname">> => <<"pid">>}},
+            {Ref, St#st{
+                next_id = Id + 2,
+                mine = maps:put(Id, Proc, St#st.mine),
+                pids = maps:put(Pid, Id, St#st.pids)
+            }};
+        Id ->
+            {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => <<"pid">>}}, St}
+    end.
 
 send_json(Sock, Frame) ->
     %% A value JSON has no type for — a pid, a ref, a fun — is the actor's

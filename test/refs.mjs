@@ -73,6 +73,14 @@ ok("the Erlang side sent to our process", await until(() => helper.state?.hellos
 root.send({ type: "TELL" });
 ok("another Erlang process can use it", await until(() => helper.state?.lates === 1));
 
+// ── an idiomatic Erlang term: a tuple with a string and self() ──────────────
+root.send({ type: "TERM" });
+await until(() => messages.some((m) => m.type === "TERM"));
+const pair = messages.find((m) => m.type === "TERM")?.pair;
+ok("a tuple arrives as an array", Array.isArray(pair) && pair[0] === "hi");
+ok("self() arrives as the root handle", pair?.[1]?.ref?.id === 0);
+console.log("term", JSON.stringify(pair?.[0]), pair?.[1]?.pname, pair?.[1]?.ref?.id);
+
 // ── a bare Erlang pid: an address and nothing else ──────────────────────────
 root.send({ type: "BARE" });
 await until(() => messages.some((m) => m.type === "BARE"));

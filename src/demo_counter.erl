@@ -54,6 +54,11 @@ handle(Body, St) ->
                 _ ->
                     {St, [#{<<"type">> => <<"NO_HELPER">>}]}
             end;
+        <<"TERM">> ->
+            %% Idiomatic Erlang, no markers: a tuple of a string and a pid.
+            %% The adapter turns it into an array and a process reference.
+            {St, [#{<<"type">> => <<"TERM">>,
+                    <<"pair">> => {<<"hi">>, self()}}]};
         <<"BARE">> ->
             %% A plain Erlang process: no state, no methods, only an address.
             {St, [#{<<"type">> => <<"BARE">>,

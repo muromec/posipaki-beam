@@ -39,6 +39,9 @@
     next_id = 2,
     announced = #{},        %% id => true: what this connection has said it can answer
     pids = #{},             %% pid => id: a pid handed out once keeps its number
+    subs = #{},             %% {local, Id} | {far, Id} => [pid()]
+    far_state = #{},        %% Id => the state a far process last published
+    waiters = #{},          %% Id => [{From, Ref}]: who waits for a far state
     phase = proto,          %% proto | init | serving
     buf = <<>>
 }).
@@ -153,6 +156,7 @@ loop(St, Workers) ->
                                     St;
                                 false -> St
                             end,
+                            _ = notify_exit(Proc#proc.id, 0, St1),
                             loop(St1#st{
                                 mine = maps:remove(Proc#proc.id, St1#st.mine),
                                 announced = maps:remove(Proc#proc.id, St1#st.announced),
@@ -162,6 +166,50 @@ loop(St, Workers) ->
                 {posipaki_send, {far, Id, _Pname}, Body} ->
                     {Body2, St2} = encode_value(Body, St),
                     loop(say_message(Id, Body2, St2, Workers), Workers);
+                {posipaki_call, From, Ref, {lookup, Name}} ->
+                    {Id, St1} = hand_out(Name, St),
+                    Answer = case Id of
+                        undefined -> {error, no_such_worker};
+                        _ -> {ok, Id, Name}
+                    end,
+                    From ! {Ref, Answer},
+                    loop(St1, Workers);
+                {posipaki_call, From, Ref, {state_local, Id}} ->
+                    Answer = case maps:get(Id, St#st.mine, none) of
+                        #proc{kind = actor, state = S, module = M} -> {ok, M:public(S)};
+                        #proc{kind = {bare, _}} -> {ok, null};
+                        none -> {error, no_such_process}
+                    end,
+                    From ! {Ref, Answer},
+                    loop(St, Workers);
+                {posipaki_call, From, Ref, {state_far, Id}} ->
+                    case maps:get(Id, St#st.far_state, undefined) of
+                        undefined ->
+                            send_json(St#st.sock, #{<<"$tune">> =>
+                                #{<<"streams">> => [<<"state">>]}, <<"to">> => Id}),
+                            St1 = St#st{waiters = add_waiter(Id, {From, Ref}, St#st.waiters)},
+                            loop(St1, Workers);
+                        State ->
+                            From ! {Ref, {ok, State}},
+                            loop(St, Workers)
+                    end;
+                {posipaki_send_local, Id, Body} ->
+                    case deliver(Id, <<"local">>, Body, St, Workers) of
+                        {ok, St1, W} -> loop(St1, W);
+                        stop -> ws_close(St)
+                    end;
+                {posipaki_subscribe, Key, Pid} ->
+                    loop(subscribe(Key, Pid, St), Workers);
+                {posipaki_unsubscribe, Key, Pid} ->
+                    loop(unsubscribe(Key, Pid, St), Workers);
+                {posipaki_stop_local, Id} ->
+                    case stop_proc(Id, St, Workers) of
+                        {ok, St1, W} -> loop(St1, W);
+                        stop -> ws_close(St)
+                    end;
+                {posipaki_stop_far, Id, _Pname} ->
+                    send_json(St#st.sock, #{<<"$stop">> => #{}, <<"to">> => Id}),
+                    loop(St, Workers);
                 tick ->
                     case on_tick(St, Workers) of
                         {ok, St2, _W} -> loop(St2, Workers);
@@ -276,6 +324,46 @@ dispatch(Frame, #st{phase = serving} = St, Workers) ->
     end.
 
 control(To, Frame, St, Workers) ->
+    case maps:get(To, St#st.theirs, none) of
+        none -> control_local(To, Frame, St, Workers);
+        {far, Id, _Pname} -> control_far(Id, Frame, St, Workers)
+    end.
+
+%% A frame about a process the far side holds: its messages, its state, its end.
+control_far(Id, Frame, St, Workers) ->
+    Key = {far, Id},
+    case maps:is_key(<<"$msg">>, Frame) of
+        true ->
+            Body = maps:get(<<"body">>, maps:get(<<"$msg">>, Frame, #{}), #{}),
+            {Body2, St1} = decode_value(Body, St),
+            notify(Key, {message, Body2}, St1),
+            {ok, St1, Workers};
+        false ->
+            case maps:is_key(<<"$state">>, Frame) of
+                true ->
+                    State = maps:get(<<"$state">>, Frame, #{}),
+                    St1 = St#st{far_state = maps:put(Id, State, St#st.far_state)},
+                    notify(Key, {state, State}, St1),
+                    answer_waiters(Id, State, St1),
+                    {ok, St1#st{waiters = maps:remove(Id, St1#st.waiters)}, Workers};
+                false ->
+                    case maps:is_key(<<"$exit">>, Frame) of
+                        true ->
+                            Exit = maps:get(<<"$exit">>, Frame, #{}),
+                            Code = maps:get(<<"code">>, Exit, 0),
+                            notify(Key, {exit, Code}, St),
+                            {ok, St#st{
+                                theirs = maps:remove(Id, St#st.theirs),
+                                far_state = maps:remove(Id, St#st.far_state),
+                                subs = maps:remove(Key, St#st.subs)
+                            }, Workers};
+                        false ->
+                            {ok, St, Workers}
+                    end
+            end
+    end.
+
+control_local(To, Frame, St, Workers) ->
     case maps:is_key(<<"$tune">>, Frame) of
         true -> tune(To, Frame, St, Workers);
         false ->
@@ -318,20 +406,24 @@ tune(To, Frame, St, Workers) ->
     end.
 
 message(To, Frame, St, Workers) ->
+    Msg = maps:get(<<"$msg">>, Frame, #{}),
+    deliver(To, maps:get(<<"fromName">>, Msg, <<"remote">>),
+            maps:get(<<"body">>, Msg, #{}), St, Workers).
+
+%% Put one message into one process, from the wire or from an Erlang handle.
+deliver(To, From, Body0, St, Workers) ->
     case fetch(To, St) of
         none ->
             {ok, St, Workers};
         #proc{paused = true} ->
             {ok, St, Workers};
         #proc{kind = {bare, Pid}} ->
-            {Body, St1} = decode_value(
-                maps:get(<<"body">>, maps:get(<<"$msg">>, Frame, #{}), #{}), St),
-            From = maps:get(<<"fromName">>, maps:get(<<"$msg">>, Frame, #{}), <<"remote">>),
+            {Body, St1} = decode_value(Body0, St),
             Pid ! {posipaki, self(), From, Body},
             {ok, St1, Workers};
         Proc ->
-            {Body0, St1} = decode_value(maps:get(<<"body">>, maps:get(<<"$msg">>, Frame, #{}), #{}), St),
-            Result = try (Proc#proc.module):handle(Body0, Proc#proc.state) catch _:_ -> error end,
+            {Body, St1} = decode_value(Body0, St),
+            Result = try (Proc#proc.module):handle(Body, Proc#proc.state) catch _:_ -> error end,
             case Result of
                 {NewState, Emitted} when is_list(Emitted) ->
                     Proc2 = Proc#proc{state = NewState},
@@ -339,7 +431,9 @@ message(To, Frame, St, Workers) ->
                     St3 = emit_all(Proc2, Emitted, St2, Workers),
                     case NewState =:= Proc#proc.state of
                         true -> {ok, St3, Workers};
-                        false -> maybe_state(Proc2, St3, Workers)
+                        false ->
+                            notify_state(Proc2, St3),
+                            maybe_state(Proc2, St3, Workers)
                     end;
                 _Other ->
                     say_message(To, #{<<"type">> => <<"ERROR">>,
@@ -371,6 +465,7 @@ stop_proc(To, St, Workers) ->
                     St;
                 false -> St
             end,
+            _ = notify_exit(To, 0, St1),
             case To of
                 0 ->
                     stop;                              % the root's end is the session's
@@ -435,6 +530,7 @@ emit_all(Proc, Emitted, St, Workers) ->
                     say_message(Id, Body2, St2, Workers),
                     St2;
                 Body when is_map(Body) ->
+                    _ = notify({local, Proc#proc.id}, {message, Body}, StAcc),
                     {Body2, St2} = encode_value(Body, StAcc),
                     say_message(Proc#proc.id, Body2, St2, Workers),
                     St2;
@@ -518,6 +614,64 @@ on_tick(St, Workers) ->
         end,
         {ok, St, Workers},
         Procs
+    ).
+
+%% ── the handle API's half ──────────────────────────────────────────────────
+
+subscribe({local, Id} = Key, Pid, St) ->
+    St1 = St#st{subs = add_sub(Key, Pid, St#st.subs)},
+    case maps:get(Id, St1#st.mine, none) of
+        #proc{kind = actor, state = S, module = M} ->
+            Pid ! {posipaki_event, Key, {state, M:public(S)}};
+        _ ->
+            ok
+    end,
+    St1;
+subscribe({far, Id} = Key, Pid, St) ->
+    send_json(St#st.sock, #{<<"$tune">> =>
+        #{<<"streams">> => [<<"message">>, <<"state">>, <<"exit">>]},
+        <<"to">> => Id}),
+    St#st{subs = add_sub(Key, Pid, St#st.subs)};
+subscribe(_Key, _Pid, St) ->
+    St.
+
+unsubscribe(Key, Pid, St) ->
+    St#st{subs = remove_sub(Key, Pid, St#st.subs)}.
+
+add_sub(Key, Pid, Subs) ->
+    Current = maps:get(Key, Subs, []),
+    case lists:member(Pid, Current) of
+        true -> Subs;
+        false -> maps:put(Key, Current ++ [Pid], Subs)
+    end.
+
+remove_sub(Key, Pid, Subs) ->
+    case maps:get(Key, Subs, []) -- [Pid] of
+        [] -> maps:remove(Key, Subs);
+        Rest -> maps:put(Key, Rest, Subs)
+    end.
+
+notify(Key, Event, St) ->
+    lists:foreach(
+        fun(Pid) -> Pid ! {posipaki_event, Key, Event} end,
+        maps:get(Key, St#st.subs, [])
+    ).
+
+notify_state(#proc{kind = actor, id = Id, state = S, module = M}, St) ->
+    notify({local, Id}, {state, M:public(S)}, St);
+notify_state(_Proc, _St) ->
+    ok.
+
+notify_exit(Id, Code, St) ->
+    notify({local, Id}, {exit, Code}, St).
+
+add_waiter(Id, Waiter, Waiters) ->
+    maps:put(Id, maps:get(Id, Waiters, []) ++ [Waiter], Waiters).
+
+answer_waiters(Id, State, St) ->
+    lists:foreach(
+        fun({From, Ref}) -> From ! {Ref, {ok, State}} end,
+        maps:get(Id, St#st.waiters, [])
     ).
 
 %% ── values: process references both ways ───────────────────────────────────

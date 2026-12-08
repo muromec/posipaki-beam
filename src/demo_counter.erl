@@ -54,6 +54,17 @@ handle(Body, St) ->
                 _ ->
                     {St, [#{<<"type">> => <<"NO_HELPER">>}]}
             end;
+        <<"UNIFORM">> ->
+            %% One probe, two kinds of handle, the same verbs.  It reports to
+            %% the far process it was given.
+            case maps:get(<<"helper">>, Body, undefined) of
+                {far, _Id, _Pname} = Helper ->
+                    Connection = self(),
+                    spawn(fun() -> uniform_probe(Connection, Helper) end),
+                    {St, []};
+                _ ->
+                    {St, [#{<<"type">> => <<"NO_HELPER">>}]}
+            end;
         <<"TERM">> ->
             %% Idiomatic Erlang, no markers: a tuple of a string and a pid.
             %% The adapter turns it into an array and a process reference.
@@ -97,3 +108,40 @@ bare_loop() ->
         _Other ->
             bare_loop()
     end.
+
+
+%% ── the same verbs for a local actor and a posipaki ref ─────────────────────
+
+uniform_probe(Connection, HelperRef) ->
+    Local = posipaki_handle:local(Connection, <<"echo">>),
+    Far = posipaki_handle:far(Connection, HelperRef),
+    ok = posipaki_handle:subscribe(Local, self()),
+    ok = posipaki_handle:subscribe(Far, self()),
+    ok = posipaki_handle:send(Local, #{<<"type">> => <<"PING">>}),
+    ok = posipaki_handle:send(Far, #{<<"type">> => <<"HELLO">>}),
+    collect(Connection, Local, Far, #{local => false, far => false}).
+
+collect(Connection, Local, Far, #{local := true, far := true} = Seen) ->
+    report(Connection, Local, Far, Seen);
+collect(Connection, Local, Far, Seen) ->
+    receive
+        {posipaki_event, {local, _}, {message, #{<<"type">> := <<"PONG">>}}} ->
+            collect(Connection, Local, Far, Seen#{local => true});
+        {posipaki_event, {far, _}, {message, #{<<"type">> := <<"ACK">>}}} ->
+            collect(Connection, Local, Far, Seen#{far => true});
+        {posipaki_event, _Key, _Event} ->
+            collect(Connection, Local, Far, Seen)
+    after 2000 ->
+        report(Connection, Local, Far, Seen)
+    end.
+
+report(_Connection, Local, Far, Seen) ->
+    LocalState = posipaki_handle:state(Local),
+    FarState = posipaki_handle:state(Far),
+    posipaki_handle:send(Far, #{
+        <<"type">> => <<"REPORT">>,
+        <<"local">> => maps:get(local, Seen),
+        <<"far">> => maps:get(far, Seen),
+        <<"local_state">> => LocalState,
+        <<"far_state">> => FarState
+    }).

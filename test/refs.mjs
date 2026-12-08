@@ -47,12 +47,16 @@ const helperDefinition = defineActor({
   handlers: {
     HELLO() {
       this.state.hellos += 1;
+      this.emit({ type: "ACK" });
     },
     LATE() {
       this.state.lates += 1;
     },
     PONG() {
       this.state.pongs += 1;
+    },
+    REPORT(message) {
+      this.state.report = message;
     },
   },
 });
@@ -72,6 +76,22 @@ ok("the Erlang side sent to our process", await until(() => helper.state?.hellos
 // not only from the actor that received it.
 root.send({ type: "TELL" });
 ok("another Erlang process can use it", await until(() => helper.state?.lates === 1));
+
+// ── one handle API for a local actor and a posipaki ref ─────────────────────
+root.send({ type: "UNIFORM", helper });
+const reported = await until(() => helper.state?.report !== undefined);
+const report = helper.state?.report ?? {};
+ok("a local Erlang actor: send, subscribe, state", reported && report.local === true);
+ok("a posipaki ref: the same verbs", reported && report.far === true);
+ok(
+  "state answers for both",
+  report.local_state?.[0] === "ok" && report.far_state?.[0] === "ok",
+);
+console.log(
+  "uniform",
+  JSON.stringify(report.local_state),
+  JSON.stringify(report.far_state),
+);
 
 // ── an idiomatic Erlang term: a tuple with a string and self() ──────────────
 root.send({ type: "TERM" });

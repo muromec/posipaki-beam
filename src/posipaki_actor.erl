@@ -1,23 +1,27 @@
 %% What a served actor is: the wire's whole demand on the application.
 %%
-%% One connection serves one actor, and the actor is a module with these
-%% functions.  `init/1` is handed the `$init` body the far side sent; `handle/2`
-%% is handed one message body and answers with the state it moved to and the
-%% messages it emits.  `public/1` is what the far side sees as `$state`.
+%% The shape is gen_server's, so an Erlang programmer already knows it:
 %%
-%% `tick/1` is optional.  When the module exports it, it is called every
-%% TICK_MS and may emit on its own, which is the live half of the seam.
+%%   init(Args)                    -> {ok, State}
+%%   handle_cast(Message, State)   -> {noreply, State}
+%%                                  | {noreply, State, [emission()]}
+%%   public(State)                 -> map()
+%%   tick(State)                   -> {noreply, State, [emission()]}   (optional)
+%%
+%% `handle_cast/2` is a message from the far side: no answer goes back, only
+%% what the actor emits.  `public/1` is what the far side sees as state.
+%% `tick/1`, when exported, runs every two seconds and may emit on its own.
 
 -module(posipaki_actor).
 
--callback init(Args :: map()) -> State :: term().
--callback handle(Body :: map(), State :: term()) ->
-    {State :: term(), [emission()]}.
+-callback init(Args :: map()) -> {ok, State :: term()}.
+-callback handle_cast(Message :: map(), State :: term()) ->
+    {noreply, State :: term()} | {noreply, State :: term(), [emission()]}.
 -callback public(State :: term()) -> map().
--callback tick(State :: term()) -> {State :: term(), [emission()]}.
-
-%% What an actor may put in its list of messages: a message to the far side,
-%% or one addressed to a process the far side handed it.
--type emission() :: map() | {send_to, Ref :: term(), map()}.
+-callback tick(State :: term()) -> {noreply, State :: term(), [emission()]}.
 
 -optional_callbacks([tick/1]).
+
+%% A message to the far side, or one addressed to a process the far side
+%% handed this actor.
+-type emission() :: map() | {send_to, Ref :: term(), map()}.

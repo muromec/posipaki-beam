@@ -3,7 +3,7 @@
 
 import { remoteClient, wsClientSpawner, defineActor } from "./posipaki.mjs";
 
-const url = process.argv[2] ?? "ws://127.0.0.1:8099";
+const url = process.argv[2] ?? "ws://127.0.0.1:8097";
 const sleep = (ms) => Bun.sleep(ms);
 
 async function until(predicate, ms = 3000) {

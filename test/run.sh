@@ -5,14 +5,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ./build.sh
-erlc -pa ebin -o ebin test/posipaki_journal_tests.erl
+erlc -pa ebin -o ebin test/*.erl
 erl -noshell -pa ebin -eval 'case eunit:test(posipaki_journal_tests, [verbose]) of ok -> halt(0); _ -> halt(1) end.'
 
 start_server() {
     erl -noshell -pa ebin -eval '
         {ok, _J} = posipaki_journal_srv:start_link(demo_journal, #{name => posipaki_journal}),
-        {ok, _L1} = posipaki_ws:start_link(#{name => live, port => 8099, actor => demo_counter, workers => [{<<"echo">>, demo_echo}]}),
-        {ok, _L2} = posipaki_ws:start_link(#{name => journal, port => 8098, actor => posipaki_journal_actor}),
+        {ok, _L1} = posipaki_ws:start_link(#{name => live, port => 8099, actor => demo_counter}),
+        {ok, _L2} = posipaki_ws:start_link(#{name => refs, port => 8097, actor => fixture_actor, workers => [{<<"echo">>, fixture_echo}]}),
+        {ok, _L3} = posipaki_ws:start_link(#{name => journal, port => 8098, actor => posipaki_journal_actor}),
         receive stop -> ok end.' >/tmp/posipaki_beam_srv.log 2>&1 &
     SERVER=$!
     trap 'kill "$SERVER" 2>/dev/null || true' EXIT
@@ -35,10 +36,10 @@ stop_server() {
     wait "$SERVER" 2>/dev/null || true
     # The next group binds the same ports; give the kernel a moment to free them.
     for _ in $(seq 1 50); do
-        if ! ss -ltn 2>/dev/null | grep -qE ':(8098|8099) '; then return; fi
+        if ! ss -ltn 2>/dev/null | grep -qE ':(8097|8098|8099) '; then return; fi
         sleep 0.1
     done
-    echo "ports 8098/8099 did not free" >&2
+    echo "ports 8097/8098/8099 did not free" >&2
     return 1
 }
 

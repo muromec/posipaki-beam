@@ -46,21 +46,25 @@ server speaks without being asked.
 
 ## Writing an actor
 
-An actor is a module with three functions and an optional fourth:
+An actor is a module shaped like a `gen_server`: `init/1` returns `{ok, State}`,
+`handle_cast/2` is a message from the client, `public/1` is what the client sees
+as state, and `tick/1` is optional.
 
 ```erlang
 -module(my_actor).
 -behaviour(posipaki_actor).
--export([init/1, handle/2, public/1]).
+-export([init/1, handle_cast/2, public/1]).
 
 init(Args) ->
-    #{count => maps:get(<<"start">>, Args, 0)}.
+    {ok, #{count => maps:get(<<"start">>, Args, 0)}}.
 
 public(State) ->
     #{<<"count">> => maps:get(count, State)}.
 
-handle(#{<<"type">> := <<"PING">>}, State) ->
-    {State, [#{<<"type">> => <<"PONG">>, <<"count">> => maps:get(count, State)}]}.
+handle_cast(#{<<"type">> := <<"PING">>}, State) ->
+    {noreply, State, [
+        #{<<"type">> => <<"PONG">>, <<"count">> => maps:get(count, State)}
+    ]}.
 ```
 
 Start a listener by hand:
@@ -77,8 +81,8 @@ application:set_env(posipaki_ws, listeners,
 application:ensure_all_started(posipaki_ws).
 ```
 
-`init/1` is handed the arguments the client spawned with. `handle/2` is handed
-one message and answers with the new state and a list of messages to emit.
+`init/1` is handed the arguments the client spawned with. `handle_cast/2` is
+handed one message and answers `{noreply, State}` or `{noreply, State, Emitted}`.
 `public/1` is what the client sees as `state` after it tunes in. `tick/1`, if
 exported, runs every two seconds and may emit on its own.
 

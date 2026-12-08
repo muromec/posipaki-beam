@@ -12,42 +12,42 @@
 -module(posipaki_journal_actor).
 -behaviour(posipaki_actor).
 
--export([init/1, handle/2, public/1, tick/1]).
+-export([init/1, handle_cast/2, public/1, tick/1]).
 
 init(Args) ->
     Default = application:get_env(posipaki_ws, journal, posipaki_journal),
-    maps:get(<<"journal">>, Args, Default).
+    {ok, maps:get(<<"journal">>, Args, Default)}.
 
-handle(#{<<"type">> := <<"ATTACH">>}, Name) ->
+handle_cast(#{<<"type">> := <<"ATTACH">>}, Name) ->
     Records = posipaki_journal_srv:records(Name),
-    {Name, [record_message(R) || R <- Records]};
-handle(#{<<"type">> := <<"ADD_RECORD">>, <<"requestId">> := RequestId,
+    {noreply, Name, [record_message(R) || R <- Records]};
+handle_cast(#{<<"type">> := <<"ADD_RECORD">>, <<"requestId">> := RequestId,
          <<"request">> := Request}, Name) ->
     case posipaki_journal_srv:append(Name, RequestId, Request) of
         {ok, Record} ->
             %% The record goes out before the answer, so a follower has folded
             %% it by the time its caller hears that the request was taken.
-            {Name, [
+            {noreply, Name, [
                 record_message(Record),
                 #{<<"type">> => <<"RECORD_ACCEPTED">>, <<"requestId">> => RequestId}
             ]};
         {refused, Reason} ->
-            {Name, [
+            {noreply, Name, [
                 #{<<"type">> => <<"RECORD_REJECTED">>,
                   <<"requestId">> => RequestId,
                   <<"reason">> => Reason}
             ]}
     end;
-handle(#{<<"type">> := <<"DETACH">>}, Name) ->
-    {Name, []};
-handle(_Body, Name) ->
-    {Name, []}.
+handle_cast(#{<<"type">> := <<"DETACH">>}, Name) ->
+    {noreply, Name};
+handle_cast(_Body, Name) ->
+    {noreply, Name}.
 
 public(Name) ->
     posipaki_journal_srv:public(Name).
 
 tick(Name) ->
-    {Name, []}.
+    {noreply, Name, []}.
 
 record_message(Record) ->
     #{<<"type">> => <<"RECORD">>, <<"record">> => Record}.

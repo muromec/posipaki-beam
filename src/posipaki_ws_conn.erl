@@ -306,7 +306,7 @@ dispatch(Frame, #st{phase = init} = St0, Workers) ->
             %% The workers are this connection's, spawned with the root.
             St1 = spawn_workers(Workers, St0),
             Root = (St1#st.root)#proc{name = RootName},
-            RootState = (Root#proc.module):init(Args),
+            {ok, RootState} = (Root#proc.module):init(Args),
             Root2 = Root#proc{state = RootState},
             St = St1#st{root = Root2, mine = maps:put(0, Root2, St1#st.mine),
                         announced = #{0 => true}},
@@ -423,18 +423,13 @@ deliver(To, From, Body0, St, Workers) ->
             {ok, St1, Workers};
         Proc ->
             {Body, St1} = decode_value(Body0, St),
-            Result = try (Proc#proc.module):handle(Body, Proc#proc.state) catch _:_ -> error end,
+            Result = try (Proc#proc.module):handle_cast(Body, Proc#proc.state)
+                     catch _:_ -> error end,
             case Result of
-                {NewState, Emitted} when is_list(Emitted) ->
-                    Proc2 = Proc#proc{state = NewState},
-                    St2 = store(Proc2, St1),
-                    St3 = emit_all(Proc2, Emitted, St2, Workers),
-                    case NewState =:= Proc#proc.state of
-                        true -> {ok, St3, Workers};
-                        false ->
-                            notify_state(Proc2, St3),
-                            maybe_state(Proc2, St3, Workers)
-                    end;
+                {noreply, NewState} ->
+                    changed(Proc, NewState, [], St1, Workers);
+                {noreply, NewState, Emitted} when is_list(Emitted) ->
+                    changed(Proc, NewState, Emitted, St1, Workers);
                 _Other ->
                     say_message(To, #{<<"type">> => <<"ERROR">>,
                                       <<"reason">> => <<"the actor refused the message">>},
@@ -490,7 +485,8 @@ store(Proc, St) ->
 spawn_workers(Workers, St) ->
     lists:foldl(
         fun({Name, Mod}, StAcc) ->
-            Proc = #proc{id = undefined, name = Name, module = Mod, state = Mod:init(#{})},
+            {ok, WState} = Mod:init(#{}),
+            Proc = #proc{id = undefined, name = Name, module = Mod, state = WState},
             StAcc#st{workers = maps:put(Name, Proc, StAcc#st.workers)}
         end,
         St,
@@ -600,7 +596,9 @@ on_tick(St, Workers) ->
                 true ->
                     Tick = try (Proc#proc.module):tick(Proc#proc.state) catch _:_ -> error end,
                     case Tick of
-                        {NewState, Emitted} when is_list(Emitted) ->
+                        {noreply, NewState} ->
+                            {ok, store(Proc#proc{state = NewState}, StAcc), W};
+                        {noreply, NewState, Emitted} when is_list(Emitted) ->
                             Proc2 = Proc#proc{state = NewState},
                             St2 = store(Proc2, StAcc),
                             St3 = emit_all(Proc2, Emitted, St2, W),
@@ -615,6 +613,19 @@ on_tick(St, Workers) ->
         {ok, St, Workers},
         Procs
     ).
+
+%% One message answered: store the fold, say what was emitted, and tell local
+%% subscribers about the move.
+changed(Proc, NewState, Emitted, St, Workers) ->
+    Proc2 = Proc#proc{state = NewState},
+    St2 = store(Proc2, St),
+    St3 = emit_all(Proc2, Emitted, St2, Workers),
+    case NewState =:= Proc#proc.state of
+        true -> {ok, St3, Workers};
+        false ->
+            notify_state(Proc2, St3),
+            maybe_state(Proc2, St3, Workers)
+    end.
 
 %% ── the handle API's half ──────────────────────────────────────────────────
 

@@ -217,7 +217,7 @@ Two packages, each with its own `rebar.config` and `.app.src`:
 The root `build.sh` compiles both into one `ebin/` for the dev tests; each
 package also builds alone with `rebar3 compile` / `rebar3 eunit` (the journal
 app needs `posipaki_ws` in `_checkouts/` while it is unpublished). CI runs the
-wire tests on Node 22 and OTP 27. Publishing waits on a licence.
+wire tests on Node 22 and OTP 27. MIT licensed (see `LICENSE`).
 
 ## What it does not do
 

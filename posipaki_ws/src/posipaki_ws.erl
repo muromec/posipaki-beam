@@ -28,20 +28,19 @@ port(Server) ->
 
 init(Opts) ->
     Port = maps:get(port, Opts, 8099),
-    Ip = maps:get(ip, Opts, {127, 0, 0, 1}),
+    Ip = maps:get(ip, Opts, any),
     Actor = maps:get(actor, Opts),
     Workers = maps:get(workers, Opts, []),
     Admit = maps:get(admit, Opts, fun(_Headers) -> ok end),
-    {ok, Listen} = gen_tcp:listen(Port, [
+    {ok, Listen} = gen_tcp:listen(Port, listen_opts(Ip) ++ [
         binary,
         {packet, raw},
         {active, false},
-        {reuseaddr, true},
-        {ip, Ip}
+        {reuseaddr, true}
     ]),
     {ok, Actual} = inet:port(Listen),
     Acceptor = spawn_link(fun() -> accept(Listen, Actor, Workers, Admit) end),
-    io:format("posipaki_ws: ws://~s:~p (~p)~n", [inet:ntoa(Ip), Actual, Actor]),
+    io:format("posipaki_ws: ws://~s:~p (~p)~n", [address(Ip), Actual, Actor]),
     {ok, #{listen => Listen, acceptor => Acceptor, port => Actual}}.
 
 handle_call(port, _From, State) ->
@@ -58,6 +57,18 @@ handle_info(_Info, State) ->
 terminate(_Reason, State) ->
     gen_tcp:close(maps:get(listen, State)),
     ok.
+
+%% `any` is dual-stack: an IPv6 socket that also accepts IPv4, which is what a
+%% listener wants unless it is told otherwise.
+listen_opts(any) ->
+    [inet6, {ip, {0, 0, 0, 0, 0, 0, 0, 0}}, {ipv6_v6only, false}];
+listen_opts({_, _, _, _} = Ip) ->
+    [inet, {ip, Ip}];
+listen_opts({_, _, _, _, _, _, _, _} = Ip) ->
+    [inet6, {ip, Ip}].
+
+address(any) -> "[::]";
+address(Ip) -> inet:ntoa(Ip).
 
 %% ── the accept loop ────────────────────────────────────────────────────────
 

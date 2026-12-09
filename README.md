@@ -75,7 +75,9 @@ Start a listener by hand:
 {ok, _} = posipaki_ws:start_link(#{name => live, port => 8099, actor => my_actor}).
 ```
 
-Listener options: `port`, `ip` (default `{127,0,0,1}`), `actor`, `workers`
+Listener options: `port`, `ip` (default `any`, a dual-stack socket that takes
+IPv4 and IPv6; pass `{127,0,0,1}` or `{0,0,0,0,0,0,0,1}` to stay on loopback),
+`actor`, `workers`
 (`[{Name, Module}]`), and `admit` — `fun(Headers) -> ok | {deny, Reason}` or
 `{Module, Function}`, called with the lowercased upgrade headers before the
 WebSocket is accepted. A refused upgrade gets `403`.

@@ -39,6 +39,16 @@ handed.subscribe("message", (message) => pongs.push(message));
 handed.send({ type: "PING" });
 ok("the handed-out process answers", await until(() => pongs.some((m) => m.type === "PONG")));
 
+const workerState = await handed.$reflection["inspect.getState"]();
+ok("a worker answers inspect.getState", typeof workerState?.pings === "number");
+
+const tree = await root.$reflection["inspect.getTree"]();
+ok(
+  "the root's tree lists the worker",
+  Array.isArray(tree?.children) && tree.children.some((child) => child.pname === "echo"),
+);
+console.log("tree", JSON.stringify(tree));
+
 // ── JS → Erlang: the root is handed a process of ours ───────────────────────
 const helperDefinition = defineActor({
   name: "helper",

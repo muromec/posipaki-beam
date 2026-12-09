@@ -316,7 +316,7 @@ dispatch(Frame, #st{phase = init} = St0, Workers) ->
             %% The root crossed: it is numbered, and what it can answer is said
             %% before anything about it.
             send_json(St#st.sock,
-                      #{<<"$r.methods">> => methods_of(Root2#proc.module), <<"to">> => 0}),
+                      #{<<"$r.methods">> => methods_for(Root2#proc.module), <<"to">> => 0}),
             {ok, St#st{phase = serving}, Workers};
         _ ->
             bad(<<"expected $init">>, St0, Workers)
@@ -592,7 +592,7 @@ announce_in(Value, St) when is_map(Value) ->
             case maps:is_key(Id, St#st.mine) andalso not maps:is_key(Id, St#st.announced) of
                 true ->
                     Methods = case maps:get(Id, St#st.mine, none) of
-                        #proc{module = M} -> methods_of(M);
+                        #proc{module = M} -> methods_for(M);
                         none -> []
                     end,
                     send_json(St#st.sock, #{<<"$r.methods">> => Methods, <<"to">> => Id}),
@@ -705,6 +705,11 @@ methods_of(Mod) ->
         false -> []
     end.
 
+%% The two introspection methods belong to the connection, not to the actor:
+%% it is the side that knows the tree and the published state.
+methods_for(Mod) ->
+    methods_of(Mod) ++ [<<"inspect.getTree">>, <<"inspect.getState">>].
+
 reflection_call(Frame, St, Workers) ->
     case [K || K <- maps:keys(Frame), is_call_key(K)] of
         [Key | _] ->
@@ -731,6 +736,30 @@ answer_call(To, Name, Seq, Args0, St, Workers) ->
         send_json(StAcc#st.sock, #{result_key(Name) => maps:put(<<"seq">>, Seq, Answer)}),
         {ok, StAcc, Workers}
     end,
+    case Name of
+        <<"inspect.getState">> ->
+            case maps:get(To, St1#st.mine, none) of
+                #proc{kind = actor, module = M, state = State} ->
+                    {Value, St2} = encode_value(M:public(State), St1),
+                    Reply(#{<<"value">> => Value}, St2);
+                #proc{kind = {bare, _}} ->
+                    Reply(#{<<"value">> => null}, St1);
+                none ->
+                    Reply(#{<<"error">> => <<"no such process">>}, St1)
+            end;
+        <<"inspect.getTree">> ->
+            case maps:get(To, St1#st.mine, none) of
+                none ->
+                    Reply(#{<<"error">> => <<"no such process">>}, St1);
+                Proc ->
+                    {Value, St2} = encode_value(tree_node(Proc, Args, St1), St1),
+                    Reply(#{<<"value">> => Value}, St2)
+            end;
+        _ ->
+            actor_call(To, Name, Args, Reply, St1)
+    end.
+
+actor_call(To, Name, Args, Reply, St1) ->
     case maps:get(To, St1#st.mine, none) of
         #proc{kind = actor, module = M, state = State} = Proc ->
             case erlang:function_exported(M, handle_call, 3) of
@@ -755,6 +784,49 @@ answer_call(To, Name, Seq, Args0, St, Workers) ->
         _ ->
             Reply(#{<<"error">> => <<"no such process">>}, St1)
     end.
+
+%% The tree this connection serves: the root, and every process numbered under
+%% it.  A bare pid has no introspection of its own, which is what its status
+%% says.
+tree_node(Proc, Args, St) ->
+    Prefix = case Args of
+        [P | _] when is_binary(P) -> P;
+        _ -> undefined
+    end,
+    case Proc#proc.id of
+        0 ->
+            Children = [tree_child(P, Proc#proc.name, Prefix)
+                        || P <- maps:values(St#st.mine), P#proc.id =/= 0],
+            #{<<"pname">> => Proc#proc.name,
+              <<"parentName">> => null,
+              <<"children">> => [C || C <- Children, C =/= drop],
+              <<"status">> => <<"running">>};
+        _ ->
+            #{<<"pname">> => Proc#proc.name,
+              <<"parentName">> => (St#st.root)#proc.name,
+              <<"children">> => [],
+              <<"status">> => status_of(Proc)}
+    end.
+
+tree_child(Proc, ParentName, Prefix) ->
+    Name = Proc#proc.name,
+    case prefix_match(Name, Prefix) of
+        true ->
+            #{<<"pname">> => Name,
+              <<"parentName">> => ParentName,
+              <<"children">> => [],
+              <<"status">> => status_of(Proc)};
+        false ->
+            drop
+    end.
+
+prefix_match(_Name, undefined) -> true;
+prefix_match(Name, Prefix) when byte_size(Name) >= byte_size(Prefix) ->
+    binary:part(Name, 0, byte_size(Prefix)) =:= Prefix;
+prefix_match(_Name, _Prefix) -> false.
+
+status_of(#proc{kind = actor}) -> <<"running">>;
+status_of(#proc{kind = {bare, _}}) -> <<"no introspection">>.
 
 %% ── values: process references both ways ───────────────────────────────────
 

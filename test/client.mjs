@@ -35,6 +35,8 @@ while (!states.some((s) => s?.count === 8) && Date.now() < deadlineMethods) {
   await Bun.sleep(20);
 }
 const got = await proc.$reflection.get();
+const stateByMethod = await proc.$reflection["inspect.getState"]();
+const tree = await proc.$reflection["inspect.getTree"]();
 
 // A push the client never asked for, beyond the first tune.
 const deadline = Date.now() + 4000;
@@ -48,6 +50,8 @@ ok("state arrives on tune (count 5)", states.some((s) => s?.count === 5));
 ok("PING is answered", said.some((m) => m.type === "PONG" && m.count === 5));
 ok("ADD moves the state", states.some((s) => s?.count === 8));
 ok("a reflection method answers", got?.count === 8);
+ok("inspect.getState answers", stateByMethod?.count === 8);
+ok("inspect.getTree answers", tree?.pname === "live" && Array.isArray(tree?.children));
 ok("the Erlang side pushes TICK", said.some((m) => m.type === "TICK"));
 
 proc.stop();

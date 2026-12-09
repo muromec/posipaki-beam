@@ -28,6 +28,8 @@ refuse() { echo "release: $*" >&2; exit 1; }
 command -v "$REBAR3" >/dev/null 2>&1 || refuse "rebar3 is not on PATH (set REBAR3=/path/to/rebar3)"
 [ -z "$(git status --porcelain)" ] || refuse "the tree has changes: commit or stash them first"
 [ "$(git rev-parse --abbrev-ref HEAD)" = "master" ] || refuse "release from master, not $(git rev-parse --abbrev-ref HEAD)"
+git fetch --quiet origin master
+[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" ] || refuse "HEAD is not origin/master; push first"
 
 version_of() {
     sed -n 's/.*{vsn, "\([^"]*\)"}.*/\1/p' "$1" | head -1

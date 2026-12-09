@@ -19,8 +19,6 @@
 -callback handle_cast(Message :: map(), State :: term()) ->
     {noreply, State :: term()} | {noreply, State :: term(), [emission()]}.
 -callback public(State :: term()) -> map().
-%% A method the far side may call: the names are announced when the process
-%% crosses, and each call is a `$r.call.<name>` frame.
 -callback methods() -> [binary()].
 -callback handle_call(Method :: binary(), Args :: [term()], State :: term()) ->
     {reply, Value :: term(), State :: term()} | {noreply, State :: term()}.

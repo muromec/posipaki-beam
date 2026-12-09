@@ -1,8 +1,10 @@
 {application, posipaki_ws,
- [{description, "posipaki remote actors over WebSocket, served from Erlang"},
+ [{description, "Serve posipaki actors from Erlang over WebSocket"},
   {vsn, "0.1.0"},
   {registered, [posipaki_ws_sup]},
   {applications, [kernel, stdlib, crypto]},
   {mod, {posipaki_ws_app, []}},
-  {env, [{listeners, []}]}
+  {env, [{listeners, []}]},
+  {licenses, ["MIT"]},
+  {links, [{"GitHub", "https://github.com/muromec/posipaki-beam"}]}
  ]}.

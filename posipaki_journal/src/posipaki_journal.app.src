@@ -1,8 +1,10 @@
 {application, posipaki_journal,
- [{description, "Durable record authorities for posipaki"},
+ [{description, "Durable record authorities for posipaki, on the BEAM"},
   {vsn, "0.1.0"},
   {registered, []},
   {applications, [kernel, stdlib, posipaki_ws]},
   {modules, []},
-  {env, [{name, posipaki_journal}]}
+  {env, [{name, posipaki_journal}]},
+  {licenses, ["MIT"]},
+  {links, [{"GitHub", "https://github.com/muromec/posipaki-beam"}]}
  ]}.

@@ -83,7 +83,9 @@ application:set_env(posipaki_ws, listeners,
 application:ensure_all_started(posipaki_ws).
 ```
 
-`init/1` is handed the arguments the client spawned with. `handle_cast/2` is
+Every served process also answers `inspect.getState` and `inspect.getTree`; the
+connection provides those two itself. `init/1` is handed the arguments the
+client spawned with. `handle_cast/2` is
 handed one message and answers `{noreply, State}` or `{noreply, State, Emitted}`.
 It is a pattern match on the message, one clause per message type; the demo
 counter in `src/demo_counter.erl` is the small version of that idiom.
@@ -98,8 +100,14 @@ A pid needs no behaviour. Put it in a value and it crosses as a process handle:
 {State, [#{<<"type">> => <<"pid">>, <<"pid">> => self()}]}
 ```
 
-The client gets a process with `send`, `stop` and `wait`; it has no state. A
-message from that client arrives at the pid as
+The client gets a process with `send`, `stop` and `wait`. A plain pid has no
+state. A pid started through `proc_lib` — a gen_server, a supervisor, a
+gen_statem — carries `'$initial_call'` in its process dictionary, which is how
+OTP's own tools tell them apart; the adapter uses the same mark and asks `sys`
+for the state. So a gen_server's state is readable through `inspect.getState`
+and arrives on tune, and its node in the tree is `"running"`.
+
+A message from that client arrives at the pid as
 
 ```erlang
 {posipaki, Connection, FromName, Body}

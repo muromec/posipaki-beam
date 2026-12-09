@@ -30,6 +30,18 @@ space split by parity:
 - an id is allocated when a process first crosses and is never reused;
 - the same process handed over twice keeps one id.
 
+## Reflection
+
+| frame | direction | meaning |
+| --- | --- | --- |
+| `$r.methods` | Erlang → client | the names a process can answer, sent when it crosses |
+| `$r.call.<name>` | both | `{seq, args}` addressed to a process |
+| `$r.result.<name>` | both | `{seq, value}` or `{seq, error}`, with no address |
+
+An answer names the seq it settles, not a process. The connection answers
+`inspect.getState` and `inspect.getTree` for every process it serves, beside
+whatever the actor's own `methods/0` announces.
+
 ## Process references
 
 Inside a value, a process is `{"$p":{"id":Id,"pname":Name}}`. Decoding replaces

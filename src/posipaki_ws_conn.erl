@@ -405,7 +405,7 @@ tune(To, Frame, St, Workers) ->
             St2 = store(Proc2, St),
             case Proc2#proc.kind =/= actor of
                 true ->
-                    {ok, St2, Workers};
+                    maybe_bare_state(Proc2, St2, Workers);
                 false ->
                     case maps:is_key(<<"state">>, Proc2#proc.kinds) of
                         true -> say_state(Proc2, St2, Workers);
@@ -742,8 +742,14 @@ answer_call(To, Name, Seq, Args0, St, Workers) ->
                 #proc{kind = actor, module = M, state = State} ->
                     {Value, St2} = encode_value(M:public(State), St1),
                     Reply(#{<<"value">> => Value}, St2);
-                #proc{kind = {bare, _}} ->
-                    Reply(#{<<"value">> => null}, St1);
+                #proc{kind = {bare, Pid}} ->
+                    case bare_state(Pid) of
+                        {ok, State} ->
+                            {Value, St2} = encode_value(State, St1),
+                            Reply(#{<<"value">> => Value}, St2);
+                        none ->
+                            Reply(#{<<"value">> => null}, St1)
+                    end;
                 none ->
                     Reply(#{<<"error">> => <<"no such process">>}, St1)
             end;
@@ -825,8 +831,47 @@ prefix_match(Name, Prefix) when byte_size(Name) >= byte_size(Prefix) ->
     binary:part(Name, 0, byte_size(Prefix)) =:= Prefix;
 prefix_match(_Name, _Prefix) -> false.
 
-status_of(#proc{kind = actor}) -> <<"running">>;
-status_of(#proc{kind = {bare, _}}) -> <<"no introspection">>.
+status_of(#proc{kind = actor}) ->
+    <<"running">>;
+status_of(#proc{kind = {bare, Pid}}) ->
+    case bare_state(Pid) of
+        {ok, _State} -> <<"running">>;
+        none -> <<"no introspection">>
+    end.
+
+%% A pid started through proc_lib — a gen_server, a supervisor, a gen_statem —
+%% carries `'$initial_call'` in its process dictionary, which is how OTP's own
+%% tools tell them apart from a plain spawn.  Such a process answers `sys` ask
+%% for its state; a plain one does not.
+bare_state(Pid) ->
+    case process_info(Pid, dictionary) of
+        {dictionary, Dictionary} ->
+            case lists:keymember('$initial_call', 1, Dictionary) of
+                true ->
+                    try {ok, sys:get_state(Pid, 100)} catch _:_ -> none end;
+                false ->
+                    none
+            end;
+        undefined ->
+            none
+    end.
+
+maybe_bare_state(#proc{kind = {bare, Pid}, kinds = Kinds, id = Id}, St, Workers) ->
+    case maps:is_key(<<"state">>, Kinds) of
+        true ->
+            case bare_state(Pid) of
+                {ok, State} ->
+                    {Value, St2} = encode_value(State, St),
+                    send_json(St2#st.sock, #{<<"$state">> => Value, <<"to">> => Id}),
+                    {ok, St2, Workers};
+                none ->
+                    {ok, St, Workers}
+            end;
+        false ->
+            {ok, St, Workers}
+    end;
+maybe_bare_state(_Proc, St, Workers) ->
+    {ok, St, Workers}.
 
 %% ── values: process references both ways ───────────────────────────────────
 

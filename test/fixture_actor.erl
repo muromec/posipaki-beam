@@ -8,7 +8,8 @@
 -export([init/1, public/1, handle_cast/2]).
 
 init(_Args) ->
-    {ok, #{bare => spawn(fun bare_loop/0), helper => undefined}}.
+    {ok, Gs} = fixture_gen_server:start(),
+    {ok, #{bare => spawn(fun bare_loop/0), gs => Gs, helper => undefined}}.
 
 public(_State) ->
     #{}.
@@ -16,6 +17,11 @@ public(_State) ->
 handle_cast(#{<<"type">> := <<"WORKER">>}, State) ->
     {noreply, State, [
         #{<<"type">> => <<"WORKER">>, <<"worker">> => {hand_out, <<"echo">>}}
+    ]};
+handle_cast(#{<<"type">> := <<"GEN_SERVER">>}, State) ->
+    {noreply, State, [
+        #{<<"type">> => <<"GEN_SERVER">>,
+          <<"pid">> => {hand_out_pid, maps:get(gs, State), <<"gs">>}}
     ]};
 handle_cast(#{<<"type">> := <<"BARE">>}, State) ->
     {noreply, State, [

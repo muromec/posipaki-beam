@@ -102,6 +102,25 @@ console.log(
   JSON.stringify(report.far_state),
 );
 
+// ── a gen_server pid: detected through proc_lib, state through sys ──────────
+root.send({ type: "GEN_SERVER" });
+await until(() => messages.some((m) => m.type === "GEN_SERVER"));
+const gs = messages.find((m) => m.type === "GEN_SERVER")?.pid;
+ok("a gen_server pid arrives as a handle", typeof gs?.send === "function");
+gs.holdRef();
+gs.tune(["state", "exit"]);
+ok("its state arrives on tune", await until(() => gs.state?.answer === 42));
+const gsState = await gs.$reflection["inspect.getState"]();
+ok("inspect.getState reads a gen_server", gsState?.answer === 42);
+const gsTree = await root.$reflection["inspect.getTree"]();
+ok(
+  "the tree marks it running",
+  Array.isArray(gsTree?.children) &&
+    gsTree.children.some((child) => child.pname === "gs" && child.status === "running"),
+);
+console.log("gs state", JSON.stringify(gsState));
+gs.stop();
+
 // ── an idiomatic Erlang term: a tuple with a string and self() ──────────────
 root.send({ type: "TERM" });
 await until(() => messages.some((m) => m.type === "TERM"));

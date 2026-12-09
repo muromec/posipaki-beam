@@ -187,6 +187,7 @@ asks the far side for a snapshot and waits for it.
 ## Tests
 
 ```sh
+bun install    # the client side of the wire: posipaki and durable-actor
 ./test/run.sh
 ```
 
@@ -194,9 +195,8 @@ Runs the eunit laws, then four wire tests: the live actor, process references
 both ways, the durable follower, and the cross-language conformance check. Each
 group gets its own Erlang VM and the script stops them on the way out.
 
-The JS tests import posipaki from `$POSIPAKI_ROOT` (default
-`/home/muromec/src/posipaki`), so point that at a posipaki checkout if yours is
-elsewhere.
+The JS tests use the posipaki packages pinned in `package.json`; nothing else
+on the machine is required.
 
 ## What it does not do
 

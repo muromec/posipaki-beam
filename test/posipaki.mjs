@@ -1,12 +1,11 @@
-// Where the posipaki build lives.  Override with POSIPAKI_ROOT when the
-// checkout is somewhere else.
+// The client side of the wire: the published packages, pinned in package.json.
+// No posipaki checkout is needed.
 
-const root = process.env.POSIPAKI_ROOT ?? "/home/muromec/src/posipaki";
-
-const remote = await import(`${root}/dist/remote/index.js`);
-const core = await import(`${root}/dist/index.js`);
-const durable = await import(`${root}/packages/durable-actor/dist/index.js`);
-
-export const { remoteClient, wsClientSpawner } = remote;
-export const { defineActor } = core;
-export const { makeDurableActor, makeDurableProxyActor, logChannel, requesting } = durable;
+export { remoteClient, wsClientSpawner } from "posipaki/remote";
+export { defineActor } from "posipaki";
+export {
+  makeDurableActor,
+  makeDurableProxyActor,
+  logChannel,
+  requesting,
+} from "posipaki-durable-actor";

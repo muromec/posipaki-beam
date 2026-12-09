@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+[ -d node_modules ] || bun install
+
 ./build.sh
 erlc -pa ebin -o ebin test/*.erl
 erl -noshell -pa ebin -eval 'case eunit:test(posipaki_journal_tests, [verbose]) of ok -> halt(0); _ -> halt(1) end.'

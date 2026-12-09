@@ -1,0 +1,12 @@
+{
+  "name": "posipaki-beam-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bash test/run.sh"
+  },
+  "devDependencies": {
+    "posipaki": "0.53.1",
+    "posipaki-durable-actor": "0.4.2"
+  }
+}

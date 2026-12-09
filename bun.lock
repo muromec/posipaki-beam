@@ -1,0 +1,18 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "posipaki-beam-tests",
+      "devDependencies": {
+        "posipaki": "0.53.1",
+        "posipaki-durable-actor": "0.4.2",
+      },
+    },
+  },
+  "packages": {
+    "posipaki": ["posipaki@0.53.1", "", {}, "sha512-9rQ2pyIbvTYDOWhvH5JBrZJY/wcG0EOR50h/DWw/GM77RcPM/bik4j1BKoxKMV5TtDPi7/mwDOyu+ZhTuOx12g=="],
+
+    "posipaki-durable-actor": ["posipaki-durable-actor@0.4.2", "", { "dependencies": { "posipaki": "^0.53.0" } }, "sha512-4f7VvOOIpYXp51ZGpeyTpJwKQ/z0eY71mox2QKlJOGZIvliDiMyhVGj5x9gNmk6MqfL5FCjVX75C5y3SoxHUqw=="],
+  }
+}

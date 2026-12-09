@@ -2,6 +2,7 @@
 // the same verdicts, and the two folds end at the same state.
 
 import { remoteClient, wsClientSpawner, makeDurableActor, makeDurableProxyActor, logChannel, requesting } from "./posipaki.mjs";
+import { sleep } from "./util.mjs";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:8098";
 
@@ -38,7 +39,6 @@ function logFromProcess(proc) {
   };
 }
 
-const sleep = (ms) => Bun.sleep(ms);
 
 async function until(predicate, ms = 3000) {
   const deadline = Date.now() + ms;

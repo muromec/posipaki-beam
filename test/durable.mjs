@@ -2,6 +2,7 @@
 // posipaki followers only fold what it emits.
 
 import { remoteClient, wsClientSpawner, makeDurableProxyActor, requesting } from "./posipaki.mjs";
+import { sleep } from "./util.mjs";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:8098";
 
@@ -48,7 +49,6 @@ function logFromProcess(proc) {
 }
 
 const ok = (label, cond) => console.log(cond ? `ok   ${label}` : `FAIL ${label}`);
-const sleep = (ms) => Bun.sleep(ms);
 
 async function connect(name) {
   const def = remoteClient(name, wsClientSpawner(url));

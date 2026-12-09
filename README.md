@@ -18,8 +18,8 @@ Status: prototype. The protocol subset is listed in
 
 ## Quick start
 
-Requires Erlang/OTP 27 or newer (for the built-in `json` module) and Bun or
-Node 22 for the client examples.
+Requires Erlang/OTP 27 or newer (for the built-in `json` module) and Node 22 or
+newer for the client examples.
 
 ```sh
 ./start.sh
@@ -187,11 +187,12 @@ asks the far side for a snapshot and waits for it.
 ## Tests
 
 ```sh
-bun install    # the client side of the wire: posipaki and durable-actor
+npm install    # the client side of the wire: posipaki and durable-actor
 ./test/run.sh
 ```
 
-Runs the eunit laws, then four wire tests: the live actor, process references
+`run.sh` uses `node`; on a machine without npm it falls back to bun for the
+install. It runs the eunit laws, then four wire tests: the live actor, process references
 both ways, the durable follower, and the cross-language conformance check. Each
 group gets its own Erlang VM and the script stops them on the way out.
 

@@ -4,7 +4,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-[ -d node_modules ] || bun install
+# Node is the target; bun is only the installer on a machine without npm.
+RUNNER="$(command -v node || command -v bun)"
+if [ ! -d node_modules ]; then
+    if command -v npm >/dev/null 2>&1; then npm install; else bun install; fi
+fi
 
 ./build.sh
 erlc -pa ebin -o ebin test/*.erl
@@ -46,11 +50,11 @@ stop_server() {
 }
 
 start_server
-bun test/client.mjs
-bun test/refs.mjs
-bun test/durable.mjs
+"$RUNNER" test/client.mjs
+"$RUNNER" test/refs.mjs
+"$RUNNER" test/durable.mjs
 stop_server
 
 start_server
-bun test/conformance.mjs
+"$RUNNER" test/conformance.mjs
 stop_server

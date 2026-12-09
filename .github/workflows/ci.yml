@@ -20,6 +20,11 @@ jobs:
       - run: ./test/run.sh
       - run: cd posipaki_ws && rebar3 compile
       - run: |
+          cd posipaki_ws_cowboy
+          mkdir -p _checkouts
+          ln -s ../../posipaki_ws _checkouts/posipaki_ws
+          rebar3 compile
+      - run: |
           cd posipaki_journal
           mkdir -p _checkouts
           ln -s ../../posipaki_ws _checkouts/posipaki_ws

@@ -1,0 +1,10 @@
+{application, posipaki_ws_cowboy,
+ [{description, "Cowboy adapter for posipaki_ws"},
+  {vsn, "0.1.0"},
+  {registered, []},
+  {applications, [kernel, stdlib, cowboy, posipaki_ws]},
+  {modules, []},
+  {env, []},
+  {licenses, ["MIT"]},
+  {links, [{"GitHub", "https://github.com/muromec/posipaki-beam"}]}
+ ]}.

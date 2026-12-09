@@ -29,11 +29,11 @@ function upgrade(port, extraHeaders = "") {
   });
 }
 
-const denied = await upgrade(8096);
+const denied = await upgrade(8094);
 ok("an upgrade without the token is refused", denied.head.startsWith("HTTP/1.1 403"));
 denied.socket.destroy();
 
-const allowed = await upgrade(8096, "x-token: secret\r\n");
+const allowed = await upgrade(8094, "x-token: secret\r\n");
 ok("an upgrade with the token is accepted", allowed.head.startsWith("HTTP/1.1 101"));
 allowed.socket.destroy();
 

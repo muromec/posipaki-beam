@@ -213,6 +213,7 @@ Two packages, each with its own `rebar.config` and `.app.src`:
 - `posipaki_ws` — the wire, the behaviour, the pid adapter, handles and
   introspection.
 - `posipaki_journal` — the durable authority, depending on `posipaki_ws`.
+- `posipaki_ws_cowboy` — the cowboy adapter, depending on `posipaki_ws`.
 
 The root `build.sh` compiles both into one `ebin/` for the dev tests; each
 package also builds alone with `rebar3 compile` / `rebar3 eunit` (the journal

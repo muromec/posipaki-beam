@@ -15,7 +15,7 @@
 %% list of messages.
 
 -module(posipaki_ws_conn).
--export([starting/4]).
+-export([starting/4, start/3, text/3, info/3]).
 
 -define(WS_GUID, <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>).
 -define(MAX_FRAME, 1048576).
@@ -32,7 +32,8 @@
 }).
 
 -record(st, {
-    sock,
+    send,                   %% fun((binary()) -> ok): one text frame out
+    sock,                   %% the TCP socket, when this session is the tcp adapter's
     root,                   %% #proc{} at id 0
     mine = #{},             %% id => #proc{} (the root and everything numbered)
     workers = #{},          %% name => #proc{}, numbered when first handed out
@@ -59,13 +60,10 @@ session(Sock, Actor, Workers, Admit) ->
     process_flag(trap_exit, true),
     case upgrade(Sock, Admit) of
         {ok, _Headers} ->
-            send_json(Sock, #{<<"$proto">> => <<"json.v1">>}),
-            erlang:send_after(?HANDSHAKE_MS, self(), posipaki_handshake_timeout),
+            Send = fun(Bin) -> ws_send(Sock, 1, Bin) end,
+            St = start(Actor, Workers, Send),
             inet:setopts(Sock, [{active, true}]),
-            loop(#st{sock = Sock, root = #proc{id = 0, module = Actor, state = undefined},
-                      mine = #{0 => #proc{id = 0, module = Actor, state = undefined}},
-                      next_id = 2},
-                 Workers);
+            loop(St#st{sock = Sock}, Workers);
         {error, Why} ->
             io:format("posipaki_ws: upgrade refused: ~p~n", [Why]),
             gen_tcp:close(Sock)
@@ -158,6 +156,124 @@ allowed({Mod, Fun}, Request) when is_atom(Mod), is_atom(Fun) ->
 allowed(_Admit, _Request) ->
     false.
 
+%% The connection state a transport drives: `start` sends the protocol frame,
+%% `text` takes one text frame in, `info` takes one Erlang message.  A transport
+%% supplies `Send`, which writes one text frame out.
+start(Actor, _Workers, Send) ->
+    erlang:send_after(?HANDSHAKE_MS, self(), posipaki_handshake_timeout),
+    St = #st{
+        send = Send,
+        root = #proc{id = 0, module = Actor, state = undefined},
+        mine = #{0 => #proc{id = 0, module = Actor, state = undefined}},
+        next_id = 2
+    },
+    send_json(St, #{<<"$proto">> => <<"json.v1">>}),
+    St.
+
+text(St, Payload, Workers) ->
+    case handle_json(Payload, St, Workers) of
+        {ok, St2, _W} -> {ok, St2};
+        stop -> stop
+    end.
+
+info(St, Workers, Msg) ->
+    case Msg of
+        posipaki_handshake_timeout ->
+            handshake_timeout(St);
+        {'EXIT', _Pid, _Reason} ->
+            {ok, St};
+        {'DOWN', Mon, process, Pid, Reason} ->
+            down(Mon, Pid, Reason, St);
+        {posipaki_send, {far, Id, _Pname}, Body} ->
+            {Body2, St2} = encode_value(Body, St),
+            {ok, say_message(Id, Body2, St2, Workers)};
+        {posipaki_send_local, Id, Body} ->
+            unwrap(deliver(Id, <<"local">>, Body, St, Workers));
+        {posipaki_call, From, Ref, Request} ->
+            call_request(From, Ref, Request, St);
+        {posipaki_subscribe, Key, Pid} ->
+            {ok, subscribe(Key, Pid, St)};
+        {posipaki_unsubscribe, Key, Pid} ->
+            {ok, unsubscribe(Key, Pid, St)};
+        {posipaki_stop_local, Id} ->
+            unwrap(stop_proc(Id, St, Workers));
+        {posipaki_stop_far, Id, _Pname} ->
+            send_json(St, #{<<"$stop">> => #{}, <<"to">> => Id}),
+            {ok, St};
+        {posipaki_info, Message} ->
+            unwrap(actor_info(0, Message, St, Workers));
+        {posipaki_info, Id, Message} ->
+            unwrap(actor_info(Id, Message, St, Workers));
+        _Other ->
+            {ok, St}
+    end.
+
+unwrap({ok, St, _W}) -> {ok, St};
+unwrap({ok, St}) -> {ok, St};
+unwrap(stop) -> stop.
+
+handshake_timeout(St) ->
+    case St#st.phase of
+        serving ->
+            {ok, St};
+        _ ->
+            send_json(St, #{<<"$error">> => <<"no protocol or init frame in time">>}),
+            stop
+    end.
+
+down(_Mon, Pid, Reason, St) ->
+    case [P || P <- maps:values(St#st.mine), P#proc.kind =:= {bare, Pid}] of
+        [] ->
+            {ok, St};
+        [Proc | _] ->
+            Code = case Reason of normal -> 0; shutdown -> 0; _ -> 1 end,
+            St1 = case maps:is_key(<<"exit">>, Proc#proc.kinds) of
+                true ->
+                    send_json(St, #{
+                        <<"$exit">> => #{<<"code">> => Code, <<"state">> => null},
+                        <<"to">> => Proc#proc.id}),
+                    St;
+                false ->
+                    St
+            end,
+            _ = notify_exit(Proc#proc.id, 0, St1),
+            {ok, St1#st{
+                mine = maps:remove(Proc#proc.id, St1#st.mine),
+                announced = maps:remove(Proc#proc.id, St1#st.announced),
+                pids = remove_pid(Pid, St1#st.pids)
+            }}
+    end.
+
+call_request(From, Ref, {lookup, Name}, St) ->
+    {Id, St1} = hand_out(Name, St),
+    Answer = case Id of
+        undefined -> {error, no_such_worker};
+        _ -> {ok, Id, Name}
+    end,
+    From ! {Ref, Answer},
+    {ok, St1};
+call_request(From, Ref, {state_local, Id}, St) ->
+    Answer = case maps:get(Id, St#st.mine, none) of
+        #proc{kind = actor, state = S, module = M} -> {ok, M:public(S)};
+        #proc{kind = {bare, _}} -> {ok, null};
+        none -> {error, no_such_process}
+    end,
+    From ! {Ref, Answer},
+    {ok, St};
+call_request(From, Ref, {state_far, Id}, St) ->
+    case maps:get(Id, St#st.far_state, undefined) of
+        undefined ->
+            send_json(St, #{<<"$tune">> =>
+                #{<<"streams">> => [<<"state">>]}, <<"to">> => Id}),
+            {ok, St#st{waiters = add_waiter(Id, {From, Ref}, St#st.waiters)}};
+        State ->
+            From ! {Ref, {ok, State}},
+            {ok, St}
+    end;
+call_request(From, Ref, _Other, St) ->
+    From ! {Ref, {error, unknown_call}},
+    {ok, St}.
+
 %% ── the frame loop ─────────────────────────────────────────────────────────
 
 %% The worker table is session state, made with the root's own start.
@@ -169,105 +285,19 @@ loop(St, Workers) ->
                 stop -> ws_close(St)
             end;
         {too_large, _Len} ->
-            send_json(St#st.sock, #{<<"$error">> => <<"frame too large">>}),
+            send_json(St, #{<<"$error">> => <<"frame too large">>}),
             ws_close(St);
         more ->
             receive
-                posipaki_handshake_timeout ->
-                    case St#st.phase of
-                        serving ->
-                            loop(St, Workers);
-                        _ ->
-                            send_json(St#st.sock,
-                                      #{<<"$error">> => <<"no protocol or init frame in time">>}),
-                            ws_close(St)
-                    end;
-                {'EXIT', _Pid, _Reason} ->
-                    %% A linked process died; the monitor on anything handed out
-                    %% is what tells the far side, not this.
-                    loop(St, Workers);
                 {tcp, _Sock, Data} ->
                     loop(St#st{buf = <<(St#st.buf)/binary, Data/binary>>}, Workers);
                 {tcp_closed, _Sock} ->
                     ok;
                 {tcp_error, _Sock, _} ->
                     ok;
-                {'DOWN', _Mon, process, _Pid, Reason} ->
-                    case [P || P <- maps:values(St#st.mine),
-                               P#proc.kind =:= {bare, _Pid}] of
-                        [] -> loop(St, Workers);
-                        [Proc | _] ->
-                            St1 = case maps:is_key(<<"exit">>, Proc#proc.kinds) of
-                                true ->
-                                    Code = case Reason of normal -> 0; shutdown -> 0; _ -> 1 end,
-                                    send_json(St#st.sock, #{
-                                        <<"$exit">> => #{<<"code">> => Code, <<"state">> => null},
-                                        <<"to">> => Proc#proc.id}),
-                                    St;
-                                false -> St
-                            end,
-                            _ = notify_exit(Proc#proc.id, 0, St1),
-                            loop(St1#st{
-                                mine = maps:remove(Proc#proc.id, St1#st.mine),
-                                announced = maps:remove(Proc#proc.id, St1#st.announced),
-                                pids = remove_pid(_Pid, St1#st.pids)
-                            }, Workers)
-                    end;
-                {posipaki_send, {far, Id, _Pname}, Body} ->
-                    {Body2, St2} = encode_value(Body, St),
-                    loop(say_message(Id, Body2, St2, Workers), Workers);
-                {posipaki_call, From, Ref, {lookup, Name}} ->
-                    {Id, St1} = hand_out(Name, St),
-                    Answer = case Id of
-                        undefined -> {error, no_such_worker};
-                        _ -> {ok, Id, Name}
-                    end,
-                    From ! {Ref, Answer},
-                    loop(St1, Workers);
-                {posipaki_call, From, Ref, {state_local, Id}} ->
-                    Answer = case maps:get(Id, St#st.mine, none) of
-                        #proc{kind = actor, state = S, module = M} -> {ok, M:public(S)};
-                        #proc{kind = {bare, _}} -> {ok, null};
-                        none -> {error, no_such_process}
-                    end,
-                    From ! {Ref, Answer},
-                    loop(St, Workers);
-                {posipaki_call, From, Ref, {state_far, Id}} ->
-                    case maps:get(Id, St#st.far_state, undefined) of
-                        undefined ->
-                            send_json(St#st.sock, #{<<"$tune">> =>
-                                #{<<"streams">> => [<<"state">>]}, <<"to">> => Id}),
-                            St1 = St#st{waiters = add_waiter(Id, {From, Ref}, St#st.waiters)},
-                            loop(St1, Workers);
-                        State ->
-                            From ! {Ref, {ok, State}},
-                            loop(St, Workers)
-                    end;
-                {posipaki_send_local, Id, Body} ->
-                    case deliver(Id, <<"local">>, Body, St, Workers) of
-                        {ok, St1, W} -> loop(St1, W);
-                        stop -> ws_close(St)
-                    end;
-                {posipaki_subscribe, Key, Pid} ->
-                    loop(subscribe(Key, Pid, St), Workers);
-                {posipaki_unsubscribe, Key, Pid} ->
-                    loop(unsubscribe(Key, Pid, St), Workers);
-                {posipaki_stop_local, Id} ->
-                    case stop_proc(Id, St, Workers) of
-                        {ok, St1, W} -> loop(St1, W);
-                        stop -> ws_close(St)
-                    end;
-                {posipaki_stop_far, Id, _Pname} ->
-                    send_json(St#st.sock, #{<<"$stop">> => #{}, <<"to">> => Id}),
-                    loop(St, Workers);
-                {posipaki_info, Message} ->
-                    case actor_info(0, Message, St, Workers) of
-                        {ok, St1, W} -> loop(St1, W);
-                        stop -> ws_close(St)
-                    end;
-                {posipaki_info, Id, Message} ->
-                    case actor_info(Id, Message, St, Workers) of
-                        {ok, St1, W} -> loop(St1, W);
+                Msg ->
+                    case info(St, Workers, Msg) of
+                        {ok, St2} -> loop(St2, Workers);
                         stop -> ws_close(St)
                     end
             end
@@ -347,14 +377,14 @@ handle_json(Payload, St, Workers) ->
     end.
 
 bad(Reason, St, Workers) ->
-    send_json(St#st.sock, #{<<"$bad">> => #{<<"reason">> => Reason}}),
+    send_json(St, #{<<"$bad">> => #{<<"reason">> => Reason}}),
     {ok, St, Workers}.
 
 dispatch(Frame, #st{phase = proto} = St, Workers) ->
     case maps:get(<<"$proto">>, Frame, undefined) of
         <<"json.v1">> -> {ok, St#st{phase = init}, Workers};
         Other ->
-            send_json(St#st.sock, #{<<"$error">> => <<"expected $proto json.v1">>}),
+            send_json(St, #{<<"$error">> => <<"expected $proto json.v1">>}),
             io:format("posipaki_ws: peer spoke ~p~n", [Other]),
             stop
     end;
@@ -372,7 +402,7 @@ dispatch(Frame, #st{phase = init} = St0, Workers) ->
                         announced = #{0 => true}},
             %% The root crossed: it is numbered, and what it can answer is said
             %% before anything about it.
-            send_json(St#st.sock,
+            send_json(St,
                       #{<<"$r.methods">> => methods_for(Root2#proc.module), <<"to">> => 0}),
             {ok, St#st{phase = serving}, Workers};
         _ ->
@@ -573,7 +603,7 @@ stop_proc(To, St, Workers) ->
             St1 = case maps:is_key(<<"exit">>, Proc#proc.kinds) of
                 true ->
                     Public = (Proc#proc.module):public(Proc#proc.state),
-                    send_json(St#st.sock, #{<<"$exit">> => #{<<"code">> => 0, <<"state">> => Public},
+                    send_json(St, #{<<"$exit">> => #{<<"code">> => 0, <<"state">> => Public},
                                             <<"to">> => To}),
                     St;
                 false -> St
@@ -685,7 +715,7 @@ emit_all(Proc, Emitted, St, Workers) ->
     ).
 
 say_message(To, Body, St0, _Workers) ->
-    send_json(St0#st.sock, #{
+    send_json(St0, #{
         <<"$msg">> => #{<<"fromName">> => from_name(To, St0), <<"body">> => Body},
         <<"to">> => To
     }),
@@ -704,7 +734,7 @@ announce_in(Value, St) when is_map(Value) ->
                         #proc{module = M} -> methods_for(M);
                         none -> []
                     end,
-                    send_json(St#st.sock, #{<<"$r.methods">> => Methods, <<"to">> => Id}),
+                    send_json(St, #{<<"$r.methods">> => Methods, <<"to">> => Id}),
                     St#st{announced = maps:put(Id, true, St#st.announced)};
                 false ->
                     St
@@ -732,7 +762,7 @@ maybe_state(#proc{kinds = Kinds} = Proc, St, Workers) ->
 
 say_state(Proc, St, Workers) ->
     Public = (Proc#proc.module):public(Proc#proc.state),
-    send_json(St#st.sock, #{<<"$state">> => Public, <<"to">> => Proc#proc.id}),
+    send_json(St, #{<<"$state">> => Public, <<"to">> => Proc#proc.id}),
     {ok, St, Workers}.
 
 %% One message answered: store the fold, say what was emitted, and tell local
@@ -760,7 +790,7 @@ subscribe({local, Id} = Key, Pid, St) ->
     end,
     St1;
 subscribe({far, Id} = Key, Pid, St) ->
-    send_json(St#st.sock, #{<<"$tune">> =>
+    send_json(St, #{<<"$tune">> =>
         #{<<"streams">> => [<<"message">>, <<"state">>, <<"exit">>]},
         <<"to">> => Id}),
     St#st{subs = add_sub(Key, Pid, St#st.subs)};
@@ -845,7 +875,7 @@ result_key(Name) -> <<"$r.result.", Name/binary>>.
 answer_call(To, Name, Seq, Args0, St, Workers) ->
     {Args, St1} = decode_value(Args0, St),
     Reply = fun(Answer, StAcc) ->
-        send_json(StAcc#st.sock, #{result_key(Name) => maps:put(<<"seq">>, Seq, Answer)}),
+        send_json(StAcc, #{result_key(Name) => maps:put(<<"seq">>, Seq, Answer)}),
         {ok, StAcc, Workers}
     end,
     case Name of
@@ -1016,7 +1046,7 @@ maybe_bare_state(#proc{kind = {bare, Pid}, kinds = Kinds, id = Id}, St, Workers)
             case bare_state(Pid) of
                 {ok, State} ->
                     {Value, St2} = encode_value(State, St),
-                    send_json(St2#st.sock, #{<<"$state">> => Value, <<"to">> => Id}),
+                    send_json(St2, #{<<"$state">> => Value, <<"to">> => Id}),
                     {ok, St2, Workers};
                 none ->
                     {ok, St, Workers}
@@ -1186,17 +1216,17 @@ number_pid(Pid, Name, St) ->
             {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Stored}}, St}
     end.
 
-send_json(Sock, Frame) ->
+send_json(#st{send = Send}, Frame) ->
     %% A value JSON has no type for — a pid, a ref, a fun — is the actor's
     %% mistake, not the connection's.  The far side is told the wire refused it
     %% and the session goes on; the alternative is one bad value taking down
     %% every process this connection serves.
     try json:encode(Frame) of
         Line ->
-            ws_send(Sock, 1, iolist_to_binary(Line))
+            Send(iolist_to_binary(Line))
     catch
         Class:Reason ->
             io:format("posipaki_ws: a frame could not be encoded: ~p:~p~n", [Class, Reason]),
-            ws_send(Sock, 1, iolist_to_binary(json:encode(
+            Send(iolist_to_binary(json:encode(
                 #{<<"$error">> => <<"a value in the frame has no JSON form">>})))
     end.

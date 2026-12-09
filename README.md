@@ -219,6 +219,13 @@ package also builds alone with `rebar3 compile` / `rebar3 eunit` (the journal
 app needs `posipaki_ws` in `_checkouts/` while it is unpublished). CI runs the
 wire tests on Node 22 and OTP 27. MIT licensed (see `LICENSE`).
 
+### Releasing
+
+`rebar3 hex publish --dry-run --yes` passes for both packages. Publish
+`posipaki_ws` first, then `posipaki_journal`, which depends on it; both need a
+Hex key (`HEX_API_KEY` or `rebar3 hex user auth`). Tag `v0.1.0` once both are
+on Hex.
+
 ## What it does not do
 
 No streaming or blob values, no calls into a client process, no TLS (terminate

@@ -28,18 +28,20 @@ port(Server) ->
 
 init(Opts) ->
     Port = maps:get(port, Opts, 8099),
+    Ip = maps:get(ip, Opts, {127, 0, 0, 1}),
     Actor = maps:get(actor, Opts),
     Workers = maps:get(workers, Opts, []),
+    Admit = maps:get(admit, Opts, fun(_Headers) -> ok end),
     {ok, Listen} = gen_tcp:listen(Port, [
         binary,
         {packet, raw},
         {active, false},
         {reuseaddr, true},
-        {ip, {127, 0, 0, 1}}
+        {ip, Ip}
     ]),
     {ok, Actual} = inet:port(Listen),
-    Acceptor = spawn_link(fun() -> accept(Listen, Actor, Workers) end),
-    io:format("posipaki_ws: ws://127.0.0.1:~p (~p)~n", [Actual, Actor]),
+    Acceptor = spawn_link(fun() -> accept(Listen, Actor, Workers, Admit) end),
+    io:format("posipaki_ws: ws://~s:~p (~p)~n", [inet:ntoa(Ip), Actual, Actor]),
     {ok, #{listen => Listen, acceptor => Acceptor, port => Actual}}.
 
 handle_call(port, _From, State) ->
@@ -59,13 +61,13 @@ terminate(_Reason, State) ->
 
 %% ── the accept loop ────────────────────────────────────────────────────────
 
-accept(Listen, Actor, Workers) ->
+accept(Listen, Actor, Workers, Admit) ->
     case gen_tcp:accept(Listen) of
         {ok, Sock} ->
-            Pid = spawn(posipaki_ws_conn, starting, [Sock, Actor, Workers]),
+            Pid = spawn(posipaki_ws_conn, starting, [Sock, Actor, Workers, Admit]),
             ok = gen_tcp:controlling_process(Sock, Pid),
             Pid ! go,
-            accept(Listen, Actor, Workers);
+            accept(Listen, Actor, Workers, Admit);
         {error, closed} ->
             ok
     end.

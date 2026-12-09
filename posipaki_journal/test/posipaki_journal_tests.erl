@@ -4,7 +4,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 start() ->
-    {ok, J} = posipaki_journal_srv:start_link(demo_journal),
+    {ok, J} = posipaki_journal_srv:start_link(test_spec),
     J.
 
 append(J, Id, N) ->

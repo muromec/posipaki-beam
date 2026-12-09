@@ -2,3 +2,5 @@
 ebin/
 erl_crash.dump
 node_modules/
+_build/
+_checkouts/

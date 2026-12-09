@@ -15,7 +15,7 @@
 -export([init/1, handle_cast/2, public/1]).
 
 init(Args) ->
-    Default = application:get_env(posipaki_ws, journal, posipaki_journal),
+    Default = application:get_env(posipaki_journal, name, posipaki_journal),
     {ok, maps:get(<<"journal">>, Args, Default)}.
 
 handle_cast(#{<<"type">> := <<"ATTACH">>}, Name) ->

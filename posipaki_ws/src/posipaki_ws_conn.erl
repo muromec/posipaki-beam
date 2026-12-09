@@ -15,9 +15,11 @@
 %% list of messages.
 
 -module(posipaki_ws_conn).
--export([starting/3]).
+-export([starting/4]).
 
 -define(WS_GUID, <<"258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>).
+-define(MAX_FRAME, 1048576).
+-define(HANDSHAKE_MS, 15000).
 
 -record(proc, {
     id,
@@ -46,15 +48,19 @@
 }).
 
 %% Spawned by the acceptor, which then hands the socket over and says `go`.
-starting(Sock, Actor, Workers) ->
+starting(Sock, Actor, Workers, Admit) ->
     receive
-        go -> session(Sock, Actor, Workers)
+        go -> session(Sock, Actor, Workers, Admit)
     end.
 
-session(Sock, Actor, Workers) ->
-    case upgrade(Sock) of
+session(Sock, Actor, Workers, Admit) ->
+    %% The connection outlives the processes it serves: a linked actor that
+    %% dies must not take the session with it.
+    process_flag(trap_exit, true),
+    case upgrade(Sock, Admit) of
         {ok, _Headers} ->
             send_json(Sock, #{<<"$proto">> => <<"json.v1">>}),
+            erlang:send_after(?HANDSHAKE_MS, self(), posipaki_handshake_timeout),
             inet:setopts(Sock, [{active, true}]),
             loop(#st{sock = Sock, root = #proc{id = 0, module = Actor, state = undefined},
                       mine = #{0 => #proc{id = 0, module = Actor, state = undefined}},
@@ -67,7 +73,7 @@ session(Sock, Actor, Workers) ->
 
 %% ── the HTTP upgrade ───────────────────────────────────────────────────────
 
-upgrade(Sock) ->
+upgrade(Sock, Admit) ->
     case read_headers(Sock, <<>>) of
         {ok, Request} ->
             case header(<<"sec-websocket-key">>, Request) of
@@ -75,19 +81,27 @@ upgrade(Sock) ->
                     gen_tcp:send(Sock, <<"HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n">>),
                     {error, no_key};
                 Key ->
-                    Accept = base64:encode(crypto:hash(sha, <<Key/binary, ?WS_GUID/binary>>)),
-                    Response = [
-                        <<"HTTP/1.1 101 Switching Protocols\r\n">>,
-                        <<"upgrade: websocket\r\n">>,
-                        <<"connection: Upgrade\r\n">>,
-                        <<"sec-websocket-accept: ">>, Accept, <<"\r\n\r\n">>
-                    ],
-                    ok = gen_tcp:send(Sock, Response),
-                    {ok, Request}
+                    case allowed(Admit, Request) of
+                        true -> upgrade_reply(Sock, Key, Request);
+                        false ->
+                            gen_tcp:send(Sock, <<"HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n">>),
+                            {error, denied}
+                    end
             end;
         {error, Why} ->
             {error, Why}
     end.
+
+upgrade_reply(Sock, Key, Request) ->
+    Accept = base64:encode(crypto:hash(sha, <<Key/binary, ?WS_GUID/binary>>)),
+    Response = [
+        <<"HTTP/1.1 101 Switching Protocols\r\n">>,
+        <<"upgrade: websocket\r\n">>,
+        <<"connection: Upgrade\r\n">>,
+        <<"sec-websocket-accept: ">>, Accept, <<"\r\n\r\n">>
+    ],
+    ok = gen_tcp:send(Sock, Response),
+    {ok, Request}.
 
 read_headers(Sock, Acc) when byte_size(Acc) < 16384 ->
     case binary:match(Acc, <<"\r\n\r\n">>) of
@@ -122,6 +136,28 @@ header_lines(Name, [Line | Rest]) ->
 trim(Bin) ->
     string:trim(Bin, both, [32, 9]).
 
+headers(Request) ->
+    lists:foldl(
+        fun(Line, Acc) ->
+            case binary:split(Line, <<":">>) of
+                [Key, Value] -> maps:put(string:lowercase(trim(Key)), trim(Value), Acc);
+                _ -> Acc
+            end
+        end,
+        #{},
+        binary:split(Request, <<"\r\n">>, [global])
+    ).
+
+allowed(Admit, Request) when is_function(Admit, 1) ->
+    Admit(headers(Request)) =:= ok;
+allowed({Mod, Fun}, Request) when is_atom(Mod), is_atom(Fun) ->
+    case code:ensure_loaded(Mod) of
+        {module, Mod} -> Mod:Fun(headers(Request)) =:= ok;
+        _ -> false
+    end;
+allowed(_Admit, _Request) ->
+    false.
+
 %% ── the frame loop ─────────────────────────────────────────────────────────
 
 %% The worker table is session state, made with the root's own start.
@@ -132,8 +168,24 @@ loop(St, Workers) ->
                 {ok, St2} -> loop(St2, Workers);
                 stop -> ws_close(St)
             end;
+        {too_large, _Len} ->
+            send_json(St#st.sock, #{<<"$error">> => <<"frame too large">>}),
+            ws_close(St);
         more ->
             receive
+                posipaki_handshake_timeout ->
+                    case St#st.phase of
+                        serving ->
+                            loop(St, Workers);
+                        _ ->
+                            send_json(St#st.sock,
+                                      #{<<"$error">> => <<"no protocol or init frame in time">>}),
+                            ws_close(St)
+                    end;
+                {'EXIT', _Pid, _Reason} ->
+                    %% A linked process died; the monitor on anything handed out
+                    %% is what tells the far side, not this.
+                    loop(St, Workers);
                 {tcp, _Sock, Data} ->
                     loop(St#st{buf = <<(St#st.buf)/binary, Data/binary>>}, Workers);
                 {tcp_closed, _Sock} ->
@@ -226,13 +278,18 @@ loop(St, Workers) ->
 parse_frame(<<_Fin:1, _Rsv:3, Op:4, _Mask:1, 0:7, Rest/binary>>) ->
     {ok, Op, <<>>, Rest};
 parse_frame(<<_Fin:1, _Rsv:3, Op:4, Mask:1, 126:7, Len:16/big, Rest/binary>>) ->
-    payload(Op, Mask, Len, Rest);
+    capped(Op, Mask, Len, Rest);
 parse_frame(<<_Fin:1, _Rsv:3, Op:4, Mask:1, 127:7, Len:64/big, Rest/binary>>) ->
-    payload(Op, Mask, Len, Rest);
+    capped(Op, Mask, Len, Rest);
 parse_frame(<<_Fin:1, _Rsv:3, Op:4, Mask:1, Len:7, Rest/binary>>) ->
     payload(Op, Mask, Len, Rest);
 parse_frame(_) ->
     more.
+
+capped(Op, Mask, Len, Rest) when Len =< ?MAX_FRAME ->
+    payload(Op, Mask, Len, Rest);
+capped(_Op, _Mask, Len, _Rest) ->
+    {too_large, Len}.
 
 payload(Op, 1, Len, Rest) when byte_size(Rest) >= 4 + Len ->
     <<MaskKey:4/binary, Masked:Len/binary, Tail/binary>> = Rest,
@@ -341,6 +398,18 @@ control(To, Frame, St, Workers) ->
 %% A frame about a process the far side holds: its messages, its state, its end.
 control_far(Id, Frame, St, Workers) ->
     Key = {far, Id},
+    case maps:is_key(<<"$release">>, Frame) of
+        true ->
+            {ok, St#st{
+                theirs = maps:remove(Id, St#st.theirs),
+                far_state = maps:remove(Id, St#st.far_state),
+                subs = maps:remove(Key, St#st.subs)
+            }, Workers};
+        false ->
+            control_far_rest(Id, Key, Frame, St, Workers)
+    end.
+
+control_far_rest(Id, Key, Frame, St, Workers) ->
     case maps:is_key(<<"$msg">>, Frame) of
         true ->
             Body = maps:get(<<"body">>, maps:get(<<"$msg">>, Frame, #{}), #{}),
@@ -373,6 +442,12 @@ control_far(Id, Frame, St, Workers) ->
     end.
 
 control_local(To, Frame, St, Workers) ->
+    case maps:is_key(<<"$release">>, Frame) of
+        true -> release(To, St, Workers);
+        false -> control_local_rest(To, Frame, St, Workers)
+    end.
+
+control_local_rest(To, Frame, St, Workers) ->
     case maps:is_key(<<"$tune">>, Frame) of
         true -> tune(To, Frame, St, Workers);
         false ->
@@ -445,6 +520,32 @@ deliver(To, From, Body0, St, Workers) ->
                                 St1, Workers),
                     {ok, St1, Workers}
             end
+    end.
+
+%% The far side let an id go: forget it, and do not stop anything.  The root is
+%% never let go of by either side.
+release(0, St, Workers) ->
+    {ok, St, Workers};
+release(To, St, Workers) ->
+    case maps:get(To, St#st.mine, none) of
+        none ->
+            {ok, St#st{
+                theirs = maps:remove(To, St#st.theirs),
+                far_state = maps:remove(To, St#st.far_state),
+                subs = maps:remove({far, To}, St#st.subs)
+            }, Workers};
+        Proc ->
+            Pids = case Proc#proc.kind of
+                {bare, Pid} -> remove_pid(Pid, St#st.pids);
+                _ -> St#st.pids
+            end,
+            {ok, St#st{
+                mine = maps:remove(To, St#st.mine),
+                workers = maps:remove(Proc#proc.name, St#st.workers),
+                announced = maps:remove(To, St#st.announced),
+                subs = maps:remove({local, To}, St#st.subs),
+                pids = Pids
+            }, Workers}
     end.
 
 pause(To, Paused, St, Workers) ->

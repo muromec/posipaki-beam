@@ -11,7 +11,7 @@ if [ ! -d node_modules ]; then
 fi
 
 ./build.sh
-erlc -pa ebin -o ebin test/*.erl
+erlc -pa ebin -o ebin posipaki_journal/test/*.erl test/*.erl
 erl -noshell -pa ebin -eval 'case eunit:test(posipaki_journal_tests, [verbose]) of ok -> halt(0); _ -> halt(1) end.'
 
 start_server() {
@@ -20,6 +20,8 @@ start_server() {
         {ok, _L1} = posipaki_ws:start_link(#{name => live, port => 8099, actor => demo_counter}),
         {ok, _L2} = posipaki_ws:start_link(#{name => refs, port => 8097, actor => fixture_actor, workers => [{<<"echo">>, fixture_echo}]}),
         {ok, _L3} = posipaki_ws:start_link(#{name => journal, port => 8098, actor => posipaki_journal_actor}),
+        {ok, _L4} = posipaki_ws:start_link(#{name => guarded, port => 8096, actor => demo_counter,
+                                             admit => {fixture_admit, allow}}),
         receive stop -> ok end.' >/tmp/posipaki_beam_srv.log 2>&1 &
     SERVER=$!
     trap 'kill "$SERVER" 2>/dev/null || true' EXIT
@@ -42,14 +44,15 @@ stop_server() {
     wait "$SERVER" 2>/dev/null || true
     # The next group binds the same ports; give the kernel a moment to free them.
     for _ in $(seq 1 50); do
-        if ! ss -ltn 2>/dev/null | grep -qE ':(8097|8098|8099) '; then return; fi
+        if ! ss -ltn 2>/dev/null | grep -qE ':(8096|8097|8098|8099) '; then return; fi
         sleep 0.1
     done
-    echo "ports 8097/8098/8099 did not free" >&2
+    echo "ports 8096/8097/8098/8099 did not free" >&2
     return 1
 }
 
 start_server
+"$RUNNER" test/hardening.mjs
 "$RUNNER" test/client.mjs
 "$RUNNER" test/refs.mjs
 "$RUNNER" test/durable.mjs

@@ -1,0 +1,8 @@
+{application, posipaki_journal,
+ [{description, "Durable record authorities for posipaki"},
+  {vsn, "0.1.0"},
+  {registered, []},
+  {applications, [kernel, stdlib, posipaki_ws]},
+  {modules, []},
+  {env, [{name, posipaki_journal}]}
+ ]}.

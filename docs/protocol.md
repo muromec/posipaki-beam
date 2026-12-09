@@ -67,5 +67,6 @@ its caller hears that the request was taken.
 
 ## Left out
 
-No byte streams or blobs, no reflection calls, no `$release` handling, no
-fragmentation, no compression, no TLS, and no admission check.
+No byte streams or blobs, no fragmentation, no compression, no TLS. A frame is
+capped at 1 MiB and the `$proto`/`$init` handshake at 15 seconds; admission is a
+listener hook, and `$release` forgets an id without stopping its process.

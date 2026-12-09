@@ -75,6 +75,11 @@ Start a listener by hand:
 {ok, _} = posipaki_ws:start_link(#{name => live, port => 8099, actor => my_actor}).
 ```
 
+Listener options: `port`, `ip` (default `{127,0,0,1}`), `actor`, `workers`
+(`[{Name, Module}]`), and `admit` — `fun(Headers) -> ok | {deny, Reason}` or
+`{Module, Function}`, called with the lowercased upgrade headers before the
+WebSocket is accepted. A refused upgrade gets `403`.
+
 or through the application:
 
 ```erlang
@@ -199,9 +204,24 @@ group gets its own Erlang VM and the script stops them on the way out.
 The JS tests use the posipaki packages pinned in `package.json`; nothing else
 on the machine is required.
 
+## Packaging
+
+Two packages, each with its own `rebar.config` and `.app.src`:
+
+- `posipaki_ws` — the wire, the behaviour, the pid adapter, handles and
+  introspection.
+- `posipaki_journal` — the durable authority, depending on `posipaki_ws`.
+
+The root `build.sh` compiles both into one `ebin/` for the dev tests; each
+package also builds alone with `rebar3 compile` / `rebar3 eunit` (the journal
+app needs `posipaki_ws` in `_checkouts/` while it is unpublished). CI runs the
+wire tests on Node 22 and OTP 27. Publishing waits on a licence.
+
 ## What it does not do
 
-No streaming or blob values, no reflection calls, no TLS or admission check, and
-no fragmentation or compression. A worker is spawned per connection, not shared.
-`$release` is ignored. The protocol reference, including the id parity rule, is
-in [docs/protocol.md](docs/protocol.md).
+No streaming or blob values, no calls into a client process, no TLS (terminate
+it in front of the listener), no fragmentation or compression. A frame is capped
+at 1 MiB and the protocol/init handshake at 15 seconds; a connection outlives the
+processes it serves (it traps exits). A worker is spawned per connection, not
+shared. The protocol reference, including the id parity rule, is in
+[docs/protocol.md](docs/protocol.md).

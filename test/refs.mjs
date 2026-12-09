@@ -121,6 +121,22 @@ ok(
 console.log("gs state", JSON.stringify(gsState));
 gs.stop();
 
+// ── a supervisor pid: the one bare process with a child list ────────────────
+root.send({ type: "SUPERVISOR" });
+await until(() => messages.some((m) => m.type === "SUPERVISOR"));
+const sup = messages.find((m) => m.type === "SUPERVISOR")?.pid;
+ok("a supervisor pid arrives as a handle", typeof sup?.send === "function");
+sup.holdRef();
+const supTree = await root.$reflection["inspect.getTree"]();
+const supNode = supTree?.children?.find((child) => child.pname === "sup");
+ok("the supervisor is running", supNode?.status === "running");
+ok(
+  "its children are in the tree",
+  Array.isArray(supNode?.children) && supNode.children.some((child) => child.pname === "worker"),
+);
+console.log("sup", JSON.stringify(supNode));
+sup.stop();
+
 // ── an idiomatic Erlang term: a tuple with a string and self() ──────────────
 root.send({ type: "TERM" });
 await until(() => messages.some((m) => m.type === "TERM"));

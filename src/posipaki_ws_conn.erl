@@ -428,7 +428,7 @@ deliver(To, From, Body0, St, Workers) ->
             {ok, St, Workers};
         #proc{kind = {bare, Pid}} ->
             {Body, St1} = decode_value(Body0, St),
-            Pid ! {posipaki, self(), From, Body},
+            posipaki_bare:send(Pid, self(), From, Body),
             {ok, St1, Workers};
         Proc ->
             {Body, St1} = decode_value(Body0, St),
@@ -449,8 +449,16 @@ deliver(To, From, Body0, St, Workers) ->
 
 pause(To, Paused, St, Workers) ->
     case fetch(To, St) of
-        none -> {ok, St, Workers};
-        Proc -> {ok, store(Proc#proc{paused = Paused}, St), Workers}
+        none ->
+            {ok, St, Workers};
+        #proc{kind = {bare, Pid}} = Proc ->
+            case Paused of
+                true -> posipaki_bare:suspend(Pid);
+                false -> posipaki_bare:resume(Pid)
+            end,
+            {ok, store(Proc#proc{paused = Paused}, St), Workers};
+        Proc ->
+            {ok, store(Proc#proc{paused = Paused}, St), Workers}
     end.
 
 stop_proc(To, St, Workers) ->
@@ -458,7 +466,7 @@ stop_proc(To, St, Workers) ->
         none ->
             {ok, St, Workers};
         #proc{kind = {bare, Pid}} ->
-            exit(Pid, shutdown),   %% the monitor says the end
+            posipaki_bare:stop(Pid),   %% the monitor says the end
             {ok, St, Workers};
         Proc ->
             St1 = case maps:is_key(<<"exit">>, Proc#proc.kinds) of
@@ -820,10 +828,28 @@ tree_child(Proc, ParentName, Prefix) ->
         true ->
             #{<<"pname">> => Name,
               <<"parentName">> => ParentName,
-              <<"children">> => [],
+              <<"children">> => bare_children(Proc),
               <<"status">> => status_of(Proc)};
         false ->
             drop
+    end.
+
+%% A supervisor is the one bare process whose children Erlang will name.
+bare_children(#proc{kind = {bare, Pid}, name = ParentName}) ->
+    [#{<<"pname">> => ChildName,
+       <<"parentName">> => ParentName,
+       <<"children">> => [],
+       <<"status">> => child_status(ChildPid)}
+     || {ChildName, ChildPid} <- posipaki_bare:children(Pid)];
+bare_children(_Proc) ->
+    [].
+
+child_status(Pid) ->
+    case posipaki_bare:kind(Pid) of
+        plain -> <<"no introspection">>;
+        proc_lib -> <<"no introspection">>;
+        dead -> <<"no introspection">>;
+        _ -> <<"running">>
     end.
 
 prefix_match(_Name, undefined) -> true;
@@ -834,27 +860,17 @@ prefix_match(_Name, _Prefix) -> false.
 status_of(#proc{kind = actor}) ->
     <<"running">>;
 status_of(#proc{kind = {bare, Pid}}) ->
-    case bare_state(Pid) of
-        {ok, _State} -> <<"running">>;
-        none -> <<"no introspection">>
+    case posipaki_bare:kind(Pid) of
+        plain -> <<"no introspection">>;
+        proc_lib -> <<"no introspection">>;
+        dead -> <<"no introspection">>;
+        _ -> <<"running">>
     end.
 
-%% A pid started through proc_lib — a gen_server, a supervisor, a gen_statem —
-%% carries `'$initial_call'` in its process dictionary, which is how OTP's own
-%% tools tell them apart from a plain spawn.  Such a process answers `sys` ask
-%% for its state; a plain one does not.
+%% A pid is asked through the transparent adapter; a posipaki actor is asked
+%% through its callbacks.
 bare_state(Pid) ->
-    case process_info(Pid, dictionary) of
-        {dictionary, Dictionary} ->
-            case lists:keymember('$initial_call', 1, Dictionary) of
-                true ->
-                    try {ok, sys:get_state(Pid, 100)} catch _:_ -> none end;
-                false ->
-                    none
-            end;
-        undefined ->
-            none
-    end.
+    posipaki_bare:state(Pid).
 
 maybe_bare_state(#proc{kind = {bare, Pid}, kinds = Kinds, id = Id}, St, Workers) ->
     case maps:is_key(<<"state">>, Kinds) of

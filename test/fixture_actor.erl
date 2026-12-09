@@ -9,7 +9,9 @@
 
 init(_Args) ->
     {ok, Gs} = fixture_gen_server:start(),
-    {ok, #{bare => spawn(fun bare_loop/0), gs => Gs, helper => undefined}}.
+    {ok, Sup} = fixture_sup:start(),
+    unlink(Sup),   %% the fixture must not die with the supervisor it hands out
+    {ok, #{bare => spawn(fun bare_loop/0), gs => Gs, sup => Sup, helper => undefined}}.
 
 public(_State) ->
     #{}.
@@ -22,6 +24,11 @@ handle_cast(#{<<"type">> := <<"GEN_SERVER">>}, State) ->
     {noreply, State, [
         #{<<"type">> => <<"GEN_SERVER">>,
           <<"pid">> => {hand_out_pid, maps:get(gs, State), <<"gs">>}}
+    ]};
+handle_cast(#{<<"type">> := <<"SUPERVISOR">>}, State) ->
+    {noreply, State, [
+        #{<<"type">> => <<"SUPERVISOR">>,
+          <<"pid">> => {hand_out_pid, maps:get(sup, State), <<"sup">>}}
     ]};
 handle_cast(#{<<"type">> := <<"BARE">>}, State) ->
     {noreply, State, [

@@ -107,6 +107,13 @@ OTP's own tools tell them apart; the adapter uses the same mark and asks `sys`
 for the state. So a gen_server's state is readable through `inspect.getState`
 and arrives on tune, and its node in the tree is `"running"`.
 
+The adapter for a pid is `posipaki_bare`: it maps each posipaki concept to the
+level the process offers. A gen_server/gen_statem gets a cast for a message,
+`sys:get_state` for its state, `sys:suspend`/`resume` for pause, and
+`gen_server:stop` for stop. A plain pid gets the `{posipaki, Connection, From,
+Body}` envelope, no state and `exit/2`. A supervisor additionally answers
+`which_children`, which is what its `getTree` node shows.
+
 A message from that client arrives at the pid as
 
 ```erlang

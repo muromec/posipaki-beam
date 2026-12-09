@@ -38,8 +38,14 @@ WS_VERSION="$(version_of posipaki_ws/src/posipaki_ws.app.src)"
 JOURNAL_VERSION="$(version_of posipaki_journal/src/posipaki_journal.app.src)"
 [ -n "$WS_VERSION" ] || refuse "cannot read the posipaki_ws version"
 [ "$WS_VERSION" = "$JOURNAL_VERSION" ] || refuse "the packages disagree: $WS_VERSION vs $JOURNAL_VERSION"
-grep -q "{posipaki_ws, \"$WS_VERSION\"}" posipaki_journal/rebar.config \
-    || refuse "posipaki_journal does not depend on posipaki_ws $WS_VERSION"
+DEP="$(sed -n 's/.*{posipaki_ws, "\([^"]*\)"}.*/\1/p' posipaki_journal/rebar.config | head -1)"
+case "$DEP" in
+    "$WS_VERSION"|"~> 0.1") : ;;
+    *) refuse "posipaki_journal's dependency '$DEP' does not take posipaki_ws $WS_VERSION" ;;
+esac
+
+[ ! -e posipaki_journal/_checkouts/posipaki_ws ] \
+    || refuse "remove posipaki_journal/_checkouts/posipaki_ws: the release must depend on Hex, not a checkout"
 
 TAG="v$WS_VERSION"
 if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
@@ -54,8 +60,6 @@ fi
 
 echo "release: building the packages"
 (cd posipaki_ws && "$REBAR3" hex build)
-mkdir -p posipaki_journal/_checkouts
-ln -sfn ../../posipaki_ws posipaki_journal/_checkouts/posipaki_ws
 (cd posipaki_journal && "$REBAR3" hex build)
 
 if [ "$PUBLISH" = 0 ]; then

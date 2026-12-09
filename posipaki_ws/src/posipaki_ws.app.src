@@ -1,6 +1,6 @@
 {application, posipaki_ws,
  [{description, "Serve posipaki actors from Erlang over WebSocket"},
-  {vsn, "0.1.0"},
+  {vsn, "0.1.1"},
   {registered, [posipaki_ws_sup]},
   {applications, [kernel, stdlib, crypto]},
   {mod, {posipaki_ws_app, []}},

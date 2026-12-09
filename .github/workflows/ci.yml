@@ -12,6 +12,7 @@ jobs:
       - uses: erlef/setup-beam@v1
         with:
           otp-version: "27"
+          rebar3-version: "3.24.0"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

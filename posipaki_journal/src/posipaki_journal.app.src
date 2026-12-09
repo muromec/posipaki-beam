@@ -1,6 +1,6 @@
 {application, posipaki_journal,
  [{description, "Durable record authorities for posipaki, on the BEAM"},
-  {vsn, "0.1.0"},
+  {vsn, "0.1.1"},
   {registered, []},
   {applications, [kernel, stdlib, posipaki_ws]},
   {modules, []},

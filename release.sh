@@ -65,8 +65,10 @@ if [ "$TESTS" = 1 ]; then
     ./test/run.sh
 fi
 
+# The API can list a release before its tarball is fetchable (the npm lesson):
+# wait for the artefact, not for the metadata.
 hex_has() {
-    curl -fsS -o /dev/null "https://hex.pm/api/packages/$1/releases/$2" 2>/dev/null
+    curl -fsS -o /dev/null "https://repo.hex.pm/tarballs/$1-$2.tar" 2>/dev/null
 }
 
 echo "release: building posipaki_ws"

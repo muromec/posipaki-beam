@@ -42,6 +42,8 @@ ok("the handed-out process answers", await until(() => pongs.some((m) => m.type 
 const workerState = await handed.$reflection["inspect.getState"]();
 ok("a worker answers inspect.getState", typeof workerState?.pings === "number");
 
+const foundEcho = await root.$reflection["inspect.find"]("echo");
+ok("inspect.find finds a served process", foundEcho?.ref?.pname === "echo");
 const tree = await root.$reflection["inspect.getTree"]();
 ok(
   "the root's tree lists the worker",
@@ -130,10 +132,14 @@ sup.holdRef();
 const supTree = await root.$reflection["inspect.getTree"]();
 const supNode = supTree?.children?.find((child) => child.pname === "sup");
 ok("the supervisor is running", supNode?.status === "running");
+const inner = supNode?.children?.find((child) => child.pname === "inner");
+ok("its child supervisor is in the tree", inner?.status === "running");
 ok(
-  "its children are in the tree",
-  Array.isArray(supNode?.children) && supNode.children.some((child) => child.pname === "worker"),
+  "the nested child is walked too",
+  Array.isArray(inner?.children) && inner.children.some((child) => child.pname === "worker"),
 );
+const foundWorker = await root.$reflection["inspect.find"]("worker");
+ok("inspect.find finds a supervisor's child", foundWorker?.ref?.pname === "worker");
 console.log("sup", JSON.stringify(supNode));
 sup.stop();
 
@@ -170,8 +176,15 @@ const outcome = await Promise.race([stopped, sleep(2000).then(() => "pending")])
 ok("stopping it ends the handle", outcome === "ended");
 console.log("bare stop:", outcome);
 
+// inspect.exit ends a served process.
+const ending = handed.wait();
+await handed.$reflection["inspect.exit"]();
+ok("inspect.exit ends the process", await Promise.race([
+  ending.then(() => true),
+  sleep(2000).then(() => false),
+]));
+
 root.stop();
-handed.releaseRef();
 helper.send({ type: "STOP" });
 await sleep(200);
 process.exit(0);

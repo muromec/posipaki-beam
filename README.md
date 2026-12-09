@@ -83,8 +83,9 @@ application:set_env(posipaki_ws, listeners,
 application:ensure_all_started(posipaki_ws).
 ```
 
-Every served process also answers `inspect.getState` and `inspect.getTree`; the
-connection provides those two itself. `init/1` is handed the arguments the
+Every served process also answers the introspection methods — `inspect.getState`,
+`inspect.getTree`, `inspect.find` and `inspect.exit`; the connection provides
+them itself. `init/1` is handed the arguments the
 client spawned with. `handle_cast/2` is
 handed one message and answers `{noreply, State}` or `{noreply, State, Emitted}`.
 It is a pattern match on the message, one clause per message type; the demo
@@ -112,7 +113,10 @@ level the process offers. A gen_server/gen_statem gets a cast for a message,
 `sys:get_state` for its state, `sys:suspend`/`resume` for pause, and
 `gen_server:stop` for stop. A plain pid gets the `{posipaki, Connection, From,
 Body}` envelope, no state and `exit/2`. A supervisor additionally answers
-`which_children`, which is what its `getTree` node shows.
+`which_children`, which is what its `getTree` node shows; a child that is itself
+a supervisor is walked too, up to five levels.  `inspect.find` searches the
+served names and those child ids, and `inspect.exit` ends the process it is
+called on.
 
 A message from that client arrives at the pid as
 

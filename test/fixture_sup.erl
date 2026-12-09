@@ -11,10 +11,10 @@ start() ->
 
 init([]) ->
     Child = #{
-        id => worker,
-        start => {fixture_gen_server, start_link, []},
+        id => inner,
+        start => {fixture_inner_sup, start_link, []},
         restart => permanent,
         shutdown => 5000,
-        type => worker
+        type => supervisor
     },
     {ok, {{one_for_one, 1, 5}, [Child]}}.

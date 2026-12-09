@@ -716,7 +716,10 @@ methods_of(Mod) ->
 %% The two introspection methods belong to the connection, not to the actor:
 %% it is the side that knows the tree and the published state.
 methods_for(Mod) ->
-    methods_of(Mod) ++ [<<"inspect.getTree">>, <<"inspect.getState">>].
+    methods_of(Mod) ++ [
+        <<"inspect.getTree">>, <<"inspect.getState">>,
+        <<"inspect.find">>, <<"inspect.exit">>
+    ].
 
 reflection_call(Frame, St, Workers) ->
     case [K || K <- maps:keys(Frame), is_call_key(K)] of
@@ -760,6 +763,33 @@ answer_call(To, Name, Seq, Args0, St, Workers) ->
                     end;
                 none ->
                     Reply(#{<<"error">> => <<"no such process">>}, St1)
+            end;
+        <<"inspect.find">> ->
+            case Args of
+                [Wanted | _] when is_binary(Wanted) ->
+                    case find_process(Wanted, St1) of
+                        {ok, {local, FoundId, FoundName}} ->
+                            {Value, St2} = encode_value({local, FoundId, FoundName}, St1),
+                            Reply(#{<<"value">> => Value}, St2);
+                        {ok, FoundPid} when is_pid(FoundPid) ->
+                            {Value, St2} = encode_value({hand_out_pid, FoundPid, Wanted}, St1),
+                            Reply(#{<<"value">> => Value}, St2);
+                        none ->
+                            Reply(#{<<"value">> => null}, St1)
+                    end;
+                _ ->
+                    Reply(#{<<"value">> => null}, St1)
+            end;
+        <<"inspect.exit">> ->
+            case maps:get(To, St1#st.mine, none) of
+                none ->
+                    Reply(#{<<"error">> => <<"no such process">>}, St1);
+                _ ->
+                    {ok, St2, _W} = Reply(#{<<"value">> => null}, St1),
+                    case To of
+                        0 -> stop;
+                        _ -> stop_proc(To, St2, Workers)
+                    end
             end;
         <<"inspect.getTree">> ->
             case maps:get(To, St1#st.mine, none) of
@@ -834,14 +864,21 @@ tree_child(Proc, ParentName, Prefix) ->
             drop
     end.
 
-%% A supervisor is the one bare process whose children Erlang will name.
+%% A supervisor is the one bare process whose children Erlang will name.  A
+%% child that is a supervisor is walked too, with a depth cap so a hand-made
+%% cycle cannot run forever.
 bare_children(#proc{kind = {bare, Pid}, name = ParentName}) ->
+    bare_child_nodes(Pid, ParentName, 0);
+bare_children(_Proc) ->
+    [].
+
+bare_child_nodes(Pid, ParentName, Depth) when Depth < 5 ->
     [#{<<"pname">> => ChildName,
        <<"parentName">> => ParentName,
-       <<"children">> => [],
+       <<"children">> => bare_child_nodes(ChildPid, ChildName, Depth + 1),
        <<"status">> => child_status(ChildPid)}
      || {ChildName, ChildPid} <- posipaki_bare:children(Pid)];
-bare_children(_Proc) ->
+bare_child_nodes(_Pid, _ParentName, _Depth) ->
     [].
 
 child_status(Pid) ->
@@ -888,6 +925,45 @@ maybe_bare_state(#proc{kind = {bare, Pid}, kinds = Kinds, id = Id}, St, Workers)
     end;
 maybe_bare_state(_Proc, St, Workers) ->
     {ok, St, Workers}.
+
+%% Find a process by the name it is known by here: a served process by its
+%% name, or a supervisor's child by the id its supervisor holds it under.
+find_process(Name, St) ->
+    case [P || P <- maps:values(St#st.mine), P#proc.name =:= Name] of
+        [Proc | _] ->
+            {ok, {local, Proc#proc.id, Proc#proc.name}};
+        [] ->
+            find_under_supervisors(maps:values(St#st.mine), Name, 0)
+    end.
+
+find_under_supervisors([], _Name, _Depth) ->
+    none;
+find_under_supervisors([#proc{kind = {bare, Pid}} | Rest], Name, Depth) ->
+    case find_child(Pid, Name, Depth) of
+        {ok, Child} -> {ok, Child};
+        none -> find_under_supervisors(Rest, Name, Depth)
+    end;
+find_under_supervisors([_ | Rest], Name, Depth) ->
+    find_under_supervisors(Rest, Name, Depth).
+
+find_child(Pid, Name, Depth) when Depth < 5 ->
+    Children = posipaki_bare:children(Pid),
+    case [C || {N, C} <- Children, N =:= Name] of
+        [Child | _] ->
+            {ok, Child};
+        [] ->
+            lists:foldl(
+                fun({_N, Child}, Acc) ->
+                    case Acc of
+                        none -> find_child(Child, Name, Depth + 1);
+                        _ -> Acc
+                    end
+                end,
+                none,
+                Children)
+    end;
+find_child(_Pid, _Name, _Depth) ->
+    none.
 
 %% ── values: process references both ways ───────────────────────────────────
 
@@ -941,11 +1017,7 @@ encode_value(Value, St) when is_map(Value) ->
 encode_value({hand_out_pid, Pid}, St) when is_pid(Pid) ->
     encode_value({hand_out_pid, Pid, <<"pid">>}, St);
 encode_value({hand_out_pid, Pid, Name}, St) when is_pid(Pid) ->
-    Id = St#st.next_id,
-    _Mon = erlang:monitor(process, Pid),
-    Proc = #proc{id = Id, name = Name, kind = {bare, Pid}},
-    St2 = St#st{next_id = Id + 2, mine = maps:put(Id, Proc, St#st.mine)},
-    {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Name}}, St2};
+    number_pid(Pid, Name, St);
 encode_value({hand_out, Name}, St) ->
     case hand_out(Name, St) of
         {undefined, St2} ->
@@ -969,7 +1041,7 @@ encode_value(Pid, St) when is_pid(Pid) ->
             Root = St#st.root,
             {#{<<"$p">> => #{<<"id">> => 0, <<"pname">> => Root#proc.name}}, St};
         false ->
-            number_pid(Pid, St)
+            number_pid(Pid, <<"pid">>, St)
     end;
 encode_value(Value, St) when is_list(Value) ->
     case Value =/= [] andalso io_lib:printable_unicode_list(Value) of
@@ -992,21 +1064,25 @@ encode_list(Value, St) ->
     ),
     {lists:reverse(Out), St2}.
 
-%% A pid handed out once keeps its id and its monitor.
-number_pid(Pid, St) ->
+%% A pid handed out once keeps its id and its monitor.  The name is the one the
+%% first hand-out gave it; a later one does not rename it.
+number_pid(Pid, Name, St) ->
     case maps:get(Pid, St#st.pids, undefined) of
         undefined ->
             Id = St#st.next_id,
             _Mon = erlang:monitor(process, Pid),
-            Proc = #proc{id = Id, name = <<"pid">>, kind = {bare, Pid}},
-            Ref = #{<<"$p">> => #{<<"id">> => Id, <<"pname">> => <<"pid">>}},
-            {Ref, St#st{
+            Proc = #proc{id = Id, name = Name, kind = {bare, Pid}},
+            {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Name}}, St#st{
                 next_id = Id + 2,
                 mine = maps:put(Id, Proc, St#st.mine),
                 pids = maps:put(Pid, Id, St#st.pids)
             }};
         Id ->
-            {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => <<"pid">>}}, St}
+            Stored = case maps:get(Id, St#st.mine, none) of
+                #proc{name = Known} -> Known;
+                none -> Name
+            end,
+            {#{<<"$p">> => #{<<"id">> => Id, <<"pname">> => Stored}}, St}
     end.
 
 send_json(Sock, Frame) ->

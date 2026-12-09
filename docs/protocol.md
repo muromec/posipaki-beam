@@ -38,9 +38,9 @@ space split by parity:
 | `$r.call.<name>` | both | `{seq, args}` addressed to a process |
 | `$r.result.<name>` | both | `{seq, value}` or `{seq, error}`, with no address |
 
-An answer names the seq it settles, not a process. The connection answers
-`inspect.getState` and `inspect.getTree` for every process it serves, beside
-whatever the actor's own `methods/0` announces.
+An answer names the seq it settles, not a process. The connection answers `inspect.getState`, `inspect.getTree`, `inspect.find` and
+`inspect.exit` for every process it serves, beside whatever the actor's own
+`methods/0` announces.
 
 ## Process references
 
